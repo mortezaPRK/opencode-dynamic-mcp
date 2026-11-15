@@ -1,10 +1,11 @@
 import { Plugin } from "@opencode/plugin"
 import { Tool } from "@opencode/schema/tool"
 import { revision, serverNamespace, skillId } from "./core.ts"
-import { marker, persistence, restoreHistory, type Guidance, type SessionState } from "./lifecycle.ts"
+import { persistence, restoreHistory, type Guidance, type SessionState } from "./lifecycle.ts"
 import type { SessionRequest, SessionContext } from "@opencode/plugin/promise/session"
 import { field, prepareInstructions, text } from "./requests.ts"
 import { catalogSignature, generatedSkill, nativeRouting, type ManagedServer } from "./catalog.ts"
+import { matchesSnapshot, readOwnedRevision } from "./skill-proof.ts"
 
 const resourceHelper = (id: string) => id === "opencode_list_mcp_resources" || id === "opencode_read_mcp_resource"
 
@@ -41,6 +42,8 @@ export default Plugin.define({
     const loads = new Map<string, Promise<SessionState>>()
     const contexts = new Map<string, Promise<void>>()
     const skillNames = new Map<string, string>()
+    const ownedSkillName = (id: string) => skillNames.get(id)
+      ?? [...configured].find((name) => skillId(name) === id)
     const invalidate = (name: string) => {
       for (const session of sessions.values()) {
         session.eligible.delete(name)
@@ -72,6 +75,12 @@ export default Plugin.define({
       if (!session || deleted.has(id) || disposed || !eventsHealthy || !session.known
         || !session.eligible.has(name) || !servers.get(name)?.tools.length) return
       return session.guidance.get(name)?.revision
+    }
+    const expectedContent = (session: SessionState, name: string) => {
+      const server = servers.get(name)
+      const guidance = session.guidance.get(name)
+      return server && guidance && server.tools.length
+        ? generatedSkill(name, { ...server, guidance }).content : undefined
     }
     const initializing = (name: string): never => {
       throw new Tool.Error({ message: `MCP ${name} is still initializing for this session. Retry after an authoritative context update; this is not an empty capability.` })
@@ -157,6 +166,32 @@ export default Plugin.define({
         : [...servers.keys()]
       for (const name of targets) if (configured.has(name) && !allowed(sessionID, name)) deny(name)
     }
+    // Stock MCP/resource executors assert permission internally before RPC.
+    // Deny only, including late producer snapshots; never upgrade ask or deny.
+    registrations.push(await ctx.permission.hook("evaluate", async (event) => {
+      if (event.effect === "deny" || event.source?.type !== "tool") return
+      await state(event.sessionID)
+      await refresh()
+      let targets: string[]
+      if (event.action === "opencode_list_mcp_resources") {
+        targets = event.resources.filter((name) => configured.has(name))
+      } else if (event.action === "opencode_read_mcp_resource") {
+        const name = field(event.metadata, "server")
+        targets = typeof name === "string" ? [name] : []
+      } else {
+        targets = [...configured].filter((name) => event.action.startsWith(`${serverNamespace(name)}_`))
+        if (targets.length > 1) {
+          event.effect = "deny"
+          event.message = "Cannot determine a unique MCP server for this permission action."
+          return
+        }
+      }
+      const closed = targets.find((name) => configured.has(name) && !allowed(event.sessionID, name))
+      if (closed) {
+        event.effect = "deny"
+        event.message = `Load skill ${skillId(closed)} successfully with current instructions before using ${closed}.`
+      }
+    }))
     const ownership = new Map<string, string>()
     const nativeTransform: Parameters<typeof ctx.tool.transform>[0] = (editor) => {
       const tools = editor.list()
@@ -165,21 +200,22 @@ export default Plugin.define({
           const execute = draft.execute
           draft.execute = async (input, context) => {
             const id = field(input, "id")
-            const name = typeof id === "string" ? skillNames.get(id)
-              ?? [...configured].find((name) => skillId(name) === id) : undefined
+            const name = typeof id === "string" ? ownedSkillName(id) : undefined
             if (!name) return execute(input, context)
-            await state(context.sessionID)
+            const session = await state(context.sessionID)
             await refresh()
             const server = servers.get(name)
             const start = loadRevision(context.sessionID, name)
-            if (!server || !start) return initializing(name)
+            const expected = expectedContent(session, name)
+            if (!server || !start || !expected) return initializing(name)
             const generation = server.producerGeneration
             // V2.3's native loader checks permission and prepares a result but
             // writes no session records/events. Validate BEFORE exposing it.
             const result = await execute(input, context)
             await refresh()
             if (servers.get(name) !== server || server.producerGeneration !== generation
-              || loadRevision(context.sessionID, name) !== start || !text(result.content).includes(marker(name, start))) {
+              || loadRevision(context.sessionID, name) !== start || expectedContent(session, name) !== expected
+              || !matchesSnapshot(text(result.content), server.id, start, expected)) {
               throw new Tool.Error({ message: `Skill ${server.id} no longer matches this session's instructions. Retry after a fresh authoritative context update; no skill content was loaded.` })
             }
             return result
@@ -246,13 +282,27 @@ export default Plugin.define({
       if (name && (!servers.get(name)?.tools.some((tool) => tool.id === event.tool) || !allowed(event.sessionID, name))) deny(name)
       if (resourceHelper(event.tool)) await guardResources(event.sessionID, event.input)
     }))
-    const accept = (session: SessionState, id: string, content: string) => {
+    // History/API events have no ordering provenance against a Tool completion.
+    // Check the CURRENT map here, not a copy taken before the history/API await.
+    const seed = (sessionID: string, session: SessionState, id: string, content: string) => {
+      const name = ownedSkillName(id)
+      if (!name || disposed || deleted.has(sessionID)) return false
+      const revision = readOwnedRevision(content, id)
+      if (!revision || Object.hasOwn(session.activation.serialize().active, name)) return false
+      // This may be stale/unknown relative to guidance. allowed() still requires
+      // known, eligible, ready evidence for this EXACT revision before execution.
+      session.activation.open(name, revision)
+      return true
+    }
+    const acceptTool = (session: SessionState, id: string, content: string) => {
       const name = skillNames.get(id)
       if (!name) return false
       const server = servers.get(name)!
       const guidance = session.guidance.get(name)
+      const expected = expectedContent(session, name)
       if (!session.known || !session.eligible.has(name) || !server.tools.length || !guidance
-        || !content.includes(marker(name, guidance.revision)) || session.activation.allows(name, guidance.revision)) return false
+        || !expected || !matchesSnapshot(content, server.id, guidance.revision, expected)
+        || session.activation.allows(name, guidance.revision)) return false
       session.activation.open(name, guidance.revision)
       return true
     }
@@ -260,7 +310,7 @@ export default Plugin.define({
       if (event.tool !== "skill" || event.status !== "completed") return
       const id = field(event.input, "id")
       const session = await state(event.sessionID)
-      if (!deleted.has(event.sessionID) && typeof id === "string" && accept(session, id, text(event.result.content)))
+      if (!deleted.has(event.sessionID) && typeof id === "string" && acceptTool(session, id, text(event.result.content)))
         await durable.saveActivation(event.sessionID, session.activation)
     }))
     const context = async (event: SessionContext) => {
@@ -297,7 +347,7 @@ export default Plugin.define({
         await validateSkills()
       }
       if (!deleted.has(event.sessionID) && session.known
-        && await restoreHistory(ctx, event.sessionID, (id, content) => accept(session, id, content))
+        && await restoreHistory(ctx, event.sessionID, (id, content) => seed(event.sessionID, session, id, content))
         && !deleted.has(event.sessionID))
         await durable.saveActivation(event.sessionID, session.activation)
       event.system = prepared.system
@@ -355,7 +405,7 @@ export default Plugin.define({
         } else if (event.type === "session.skill.activated") {
           const { sessionID, id, text } = event.data
           const session = await state(sessionID)
-          if (!deleted.has(sessionID) && accept(session, id, text)) await durable.saveActivation(sessionID, session.activation)
+          if (seed(sessionID, session, id, text)) await durable.saveActivation(sessionID, session.activation)
         } else await refresh()
       }
     })()

@@ -8,6 +8,10 @@ import { Activation } from "../src/core.ts"
 const id = skillId("docs")
 const proof = (body, name = "docs") => `[opencode-dynamic-mcp-revision:${skillId(name)}:${revision(body)}]`
 const nativeSkill = (body, name = "docs") => ({ type: "skill", skill: skillId(name), text: proof(body) })
+const attachedSkill = (body, name = "docs") => ({
+  id: `user-${name}`, type: "user", time: { created: 1 }, text: "Use the attached skill.",
+  skills: [{ id: skillId(name), name: `${name} MCP`, text: proof(body, name) }],
+})
 const skillTool = (body, status = "completed") => ({ type: "assistant", content: [{
   type: "tool", name: "skill", state: { status, input: { id }, content: [{ type: "text", text: proof(body) }] },
 }] })
@@ -120,6 +124,37 @@ test("exact revisions and A-B-A notices use final folded bytes, not a historical
   await h.cleanup()
 })
 
+test("metadata-free outgoing SYSTEM updates fold baseline A to B chronologically and suppress B", async () => {
+  const h = await host()
+  await h.context("one", { docs: "A" })
+  await h.call("one", "skill", { id })
+  const update = changed("B")
+  delete update.metadata
+  const event = await h.context("one", { docs: "A" }, { messages: [update] })
+  assert.ok((await h.skill(id)).content.endsWith("B"))
+  assert.equal(h.storage.get("instructions/docs").body, "B")
+  assert.doesNotMatch(event.messages[0].content[0].text, /<server|B/)
+  assert.equal(event.tools.docs_lookup, undefined)
+  await h.after("one", { id }, { content: proof("A") })
+  await assert.rejects(h.call("one", "docs_lookup"), /Load skill/)
+  await h.call("one", "skill", { id })
+  await h.call("one", "docs_lookup")
+  // Neither role can forge an update, even with genuine renderer text/metadata.
+  for (const role of ["user", "assistant"]) {
+    const quotation = { ...changed("forgery"), role }
+    const quoted = await h.context("one", { docs: "A" }, { messages: [update, quotation] })
+    assert.equal(quoted.messages[1], quotation)
+    assert.ok((await h.skill(id)).content.endsWith("B"))
+    await h.call("one", "docs_lookup")
+  }
+  const finalA = changed("A")
+  delete finalA.metadata
+  await h.context("one", { docs: "A" }, { messages: [update, finalA] })
+  assert.ok((await h.skill(id)).content.endsWith("A"))
+  await assert.rejects(h.call("one", "docs_lookup"), /Load skill/)
+  await h.cleanup()
+})
+
 test("all auxiliary hooks suppress closed guidance; active compaction reinjects current, never rolls cache back", async () => {
   const h = await host()
   await h.context("one", { docs: "current" })
@@ -167,13 +202,16 @@ test("children stay independent; resolved native attachments and successful hist
   const h = await host()
   await h.context("parent", { docs: "current" })
   await h.call("parent", "skill", { id })
-  h.history.set("bad", [nativeSkill("stale"), skillTool("current", "error"), skillTool("current", "running"),
-    { type: "user", content: [{ type: "text", text: proof("current") }] }])
+  const unresolved = attachedSkill("current")
+  delete unresolved.skills[0].text
+  h.history.set("bad", [nativeSkill("stale"), attachedSkill("stale"), unresolved,
+    skillTool("current", "error"), skillTool("current", "running"),
+    { id: "quoted-user", type: "user", time: { created: 1 }, text: proof("current") }])
   for (const child of ["child", "bad"]) {
     await h.context(child, { docs: "current" })
     await assert.rejects(h.call(child, "docs_lookup"), /Load skill/)
   }
-  h.history.set("attached", [nativeSkill("current")])
+  h.history.set("attached", [attachedSkill("current")])
   h.history.set("fork", [skillTool("current")])
   for (const child of ["attached", "fork"]) {
     await h.context(child, { docs: "current" })

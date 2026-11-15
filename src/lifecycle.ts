@@ -52,7 +52,7 @@ export function persistence(storage: Plugin.Context["storage"]) {
   }
 }
 
-/** Resolved native records only: no user text, inherited parent state, or failed tool calls. */
+/** Resolved native records/attachments only: no plain user text or failed tool calls. */
 export async function restoreHistory(
   ctx: Plugin.Context, id: string,
   accept: (id: string, content: string) => boolean,
@@ -60,6 +60,9 @@ export async function restoreHistory(
   let changed = false
   for (const message of await ctx.session.context({ sessionID: id })) {
     if (message.type === "skill") changed = accept(message.skill, message.text) || changed
+    if (message.type === "user") for (const skill of message.skills ?? []) {
+      if (typeof skill.text === "string") changed = accept(skill.id, skill.text) || changed
+    }
     if (message.type !== "assistant") continue
     for (const part of message.content) {
       if (part.type !== "tool" || part.name !== "skill" || part.state.status !== "completed") continue

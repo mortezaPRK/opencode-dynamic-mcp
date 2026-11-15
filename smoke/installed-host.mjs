@@ -4,7 +4,7 @@ import { lstat, readFile } from "node:fs/promises"
 import { userInfo } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
-import { guidance, scriptedProvider } from "./scripted-provider.mjs"
+import { fixtureKey, guidance, scriptedProvider } from "./scripted-provider.mjs"
 
 const root = process.cwd()
 const location = { directory: join(root, "workspace") }
@@ -99,7 +99,8 @@ const host = await OpenCode.create({
       model: "smoke/scripted",
       providers: { smoke: {
         package: "@opencode/ai/providers/openai-compatible",
-        settings: { baseURL: `${stub.origin}/v1`, apiKey: false, encoding: "none", transport: "http", timeout: 10_000 },
+        // Core 2.3's settings bridge requires a string, unlike the lower AI API.
+        settings: { baseURL: `${stub.origin}/v1`, apiKey: fixtureKey, encoding: "none", transport: "http", timeout: 10_000 },
         models: { scripted: {
           capabilities: { tools: true, input: ["text"], output: ["text"], reasoning: { supported: false } },
           limit: { context: 100_000, output: 1024 },
@@ -165,7 +166,7 @@ try {
   phase = "model-selection"
   const available = await host.model.list({ location }, { signal: AbortSignal.timeout(5000) })
   scriptedModelAvailable = available.data.some((model) => model.providerID === "smoke" && model.id === "scripted")
-  assert.ok(scriptedModelAvailable, "public model catalog must expose the configured keyless scripted model")
+  assert.ok(scriptedModelAvailable, "public model catalog must expose the configured offline scripted model")
   phase = "scripted-prompt"
   stub.skillID = generated.id
   // Fresh session: no attachment, API skill load, direct context hook or manual activation.

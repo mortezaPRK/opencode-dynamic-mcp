@@ -6,6 +6,7 @@ import { join } from "node:path"
 const secret = "DYNAMIC_MCP_SMOKE_PRIVATE_GUIDANCE"
 export const guidance = `${secret}: use ping for fixture documentation.`
 export const pong = "DYNAMIC_MCP_SMOKE_PONG"
+export const fixtureKey = "opencode-dynamic-mcp-smoke-not-a-real-key"
 
 export function scriptedProvider(root) {
   const stub = { origin: "https://dynamic-mcp-smoke.invalid", skillID: undefined, requests: 0, failure: undefined }
@@ -14,7 +15,7 @@ export function scriptedProvider(root) {
       const request = new Request(input, init)
       assert.equal(request.url, `${stub.origin}/v1/chat/completions`)
       assert.equal(request.method, "POST")
-      assert.equal(request.headers.has("authorization"), false, "stub must not need credentials")
+      assert.ok(request.headers.get("authorization") === `Bearer ${fixtureKey}`, "stub must receive only the fixed non-secret fixture key")
       const body = await request.json()
       assert.equal(body.model, "scripted")
       assert.equal(body.stream, true)

@@ -26,7 +26,7 @@ const openingPattern = /^<(mcp_instructions|server)((?:\s+[A-Za-z_:][\w:.-]*\s*=
 const attributePattern = /([A-Za-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g
 
 /** Capture and strip with one grammar. Bare blocks require exact eligible server names.
- * Standalone bare blocks are supported; once MCP source boundaries are present, only
+ * Standalone bare blocks are supported; in messages with MCP source boundaries, only
  * bare blocks inside an added/changed group are captured. Unrelated sources stay intact.
  * A recognized malformed wrapper invalidates the entire input; `stripped` is empty so
  * a caller cannot accidentally forward partially parsed instructions. Do not use on user text.
@@ -89,11 +89,20 @@ export function parseInstructions(text: string, eligibleServers: ReadonlySet<str
   }
   if (wrapper || server) return malformed()
   // Use the same top-level source grammar as reconstruction; never inspect block bodies.
-  let scoped = false
-  let group: "delta" | "replacement" | undefined
   let through = 0
-  const recognized = blocks.map((block): Block => {
-    for (const line of sourceLines(text.slice(through, block.start))) {
+  const gaps = blocks.map((block) => {
+    const lines = sourceLines(text.slice(through, block.start))
+    through = block.end
+    return lines
+  })
+  gaps.push(sourceLines(text.slice(through)))
+  // Decide message scope before capturing preceding bare blocks, using gaps only.
+  // Headings quoted inside opaque server bodies must not disable standalone capture.
+  let scoped = blocks.some((block) => block.kind === "wrapper")
+    || gaps.some((lines) => lines.some((line) => line.kind !== "blank" && line.kind !== "unrelated"))
+  let group: "delta" | "replacement" | undefined
+  const recognized = blocks.map((block, index): Block => {
+    for (const line of gaps[index]) {
       if (line.kind === "blank") continue
       if (line.kind === "delta" || line.kind === "replacement") {
         scoped = true
@@ -103,7 +112,6 @@ export function parseInstructions(text: string, eligibleServers: ReadonlySet<str
         group = undefined
       }
     }
-    through = block.end
     if (block.kind === "wrapper") {
       scoped = true
       group = undefined
@@ -218,7 +226,10 @@ export function reconstructInstructions(
         if (group === "delta") failure = true
         needsPayload = false
         servers.clear()
-      } else if (group === "replacement" || !block.entries.length) endGroup()
+      } else if (group === "replacement" || !block.entries.length) {
+        if (group) failure = true
+        endGroup()
+      }
       if (block.kind === "wrapper" || group === "delta") {
         needsPayload = false
         for (const entry of block.entries) {

@@ -33,17 +33,20 @@ export default Plugin.define({
     // the epoch-filtered instruction-notice contract introduced in 2.3.0.
     const version = ctx.app?.version
     const stable = typeof version === "string"
-      ? /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(version)
+      ? /^2\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(version)
       : null
-    if (!stable || BigInt(stable[1]) < 2n || (BigInt(stable[1]) === 2n && BigInt(stable[2]) < 3n)) {
-      throw new Error(`opencode-dynamic-mcp requires stable OpenCode >=2.3.0; cannot verify instruction safety for version ${JSON.stringify(version)}.`)
+    if (!stable || Number(stable[1]) < 3) {
+      throw new Error(`opencode-dynamic-mcp requires stable OpenCode 2.x >=2.3.0; received ${JSON.stringify(version)}.`)
     }
     const registrations: { dispose(): Promise<void> }[] = []
     const enabled = new Set<string>()
+    const configured = new Set<string>()
     registrations.push(await ctx.mcp.transform((editor) => {
       enabled.clear()
+      configured.clear()
       const namespaces = new Set<string>()
       for (const [name, config] of editor.list()) {
+        configured.add(name)
         if (config.disabled) continue
         const namespace = serverNamespace(name)
         if (namespaces.has(namespace)) throw new Error(`MCP namespace collision: ${namespace}`)
@@ -68,11 +71,12 @@ export default Plugin.define({
       guidance: Map<string, Guidance>
       eligible: Set<string>
       known: boolean
+      recognized: Set<string>
     }>()
     const state = (id: string) => {
       let session = sessions.get(id)
       if (!session) {
-        session = { activation: new Activation(), guidance: new Map(), eligible: new Set(), known: false }
+        session = { activation: new Activation(), guidance: new Map(), eligible: new Set(), known: false, recognized: new Set() }
         sessions.set(id, session)
       }
       return session
@@ -158,6 +162,11 @@ export default Plugin.define({
       }
     }))
     registrations.push(await ctx.session.hook("context", async (event) => {
+      const session = state(event.sessionID)
+      // Revoke request authority before validation: a rejected request must not
+      // leave an older executable snapshot authorized by the previous request.
+      session.known = false
+      session.eligible = new Set()
       // Use the ORIGINAL request inventory before hiding closed tools. Missing
       // tools reflect this request's permissions, not global server removal.
       const eligible = new Set([...ownership].filter(([id]) => Object.hasOwn(event.tools, id)).map(([, name]) => name))
@@ -166,12 +175,57 @@ export default Plugin.define({
       const updates = event.messages.filter((message) => message.role === "system"
         && message.metadata?.notice === "instructions")
         .map((message) => text(message.content))
-      const snapshot = reconstructInstructions(inventories.length === 1 ? inventories[0] : undefined, updates, eligible)
-      const session = state(event.sessionID)
-      session.eligible = eligible
+      // Recognition is not authorization. Disabled, pending and historical
+      // servers still need suppression, even when absent from request tools.
+      const recognized = new Set([...configured, ...session.recognized])
+      const parse = (value: string) => {
+        const parsed = parseInstructions(value, recognized)
+        if (parsed.status === "malformed") throw new Error("Malformed MCP instructions; refusing to dispatch this request.")
+        return parsed
+      }
+      const discover = (source: string, notice: boolean) => {
+        const parsed = parse(source)
+        const candidates = new Set(recognized)
+        for (const block of parsed.blocks) {
+          // Reuse the parser's grammar to read otherwise-unrecognized bare
+          // names. Only a native notice group below may establish them as MCP.
+          const entries = block.kind === "wrapper" ? block.entries
+            : parse(`<mcp_instructions>${source.slice(block.start, block.end)}</mcp_instructions>`).entries
+          for (const entry of entries) {
+            candidates.add(entry.name)
+            if (block.kind === "wrapper") recognized.add(entry.name)
+          }
+        }
+        if (!notice) return
+        for (const block of parsed.blocks) {
+          const evidence = reconstructInstructions([], [source.slice(0, block.end)], candidates)
+          if (evidence.status === "known") for (const name of evidence.servers.keys()) recognized.add(name)
+        }
+      }
+      for (const inventory of inventories) {
+        if (!Array.isArray(inventory)) continue
+        for (const entry of inventory) {
+          if (field(entry, "key") !== "core/mcp-guidance") continue
+          const source = field(entry, "text")
+          if (typeof source === "string") discover(source, false)
+        }
+      }
+      for (const update of updates) discover(update, true)
+      const snapshot = reconstructInstructions(inventories.length === 1 ? inventories[0] : undefined, updates, recognized)
+      // Prepare every policy edit before committing any edits or promoting
+      // guidance. Never use the malformed parser sentinel as replacement text.
+      const system = event.system.map((part) => ({ ...part, text: parse(part.text).stripped }))
+      const messages = event.messages.map((message) => message.role !== "system" ? message : {
+        ...message,
+        content: message.content.map((part) => part.type !== "text" ? part : {
+          ...part, text: parse(part.text).stripped,
+        }),
+      })
+      session.recognized = recognized
       session.known = snapshot.status === "known"
       let changed = false
       if (snapshot.status === "known") {
+        session.eligible = eligible
         for (const name of eligible) {
           const body = snapshot.servers.get(name) ?? ""
           const guidance = { body, revision: revision(body) }
@@ -185,15 +239,8 @@ export default Plugin.define({
       }
       if (changed) await ctx.skill.reload()
       // Strip only trusted system text; user/assistant quotations are not evidence.
-      // Malformed recognized markup yields empty text rather than leaking it.
-      const names = new Set(servers.keys())
-      event.system = event.system.map((part) => ({ ...part, text: parseInstructions(part.text, names).stripped }))
-      event.messages = event.messages.map((message) => message.role !== "system" ? message : {
-        ...message,
-        content: message.content.map((part) => part.type !== "text" ? part : {
-          ...part, text: parseInstructions(part.text, names).stripped,
-        }),
-      })
+      event.system = system
+      event.messages = messages
       for (const [id, name] of ownership) if (!allowed(event.sessionID, name)) delete event.tools[id]
       const active = [...eligible].filter((name) => allowed(event.sessionID, name))
       if (active.length) event.system.push({ type: "text", text: active.map((name) =>

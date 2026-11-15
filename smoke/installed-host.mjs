@@ -247,9 +247,12 @@ function safeError(value, depth = 0) {
   if (!value || depth > 4) return undefined
   if (Array.isArray(value)) return value.slice(0, 3).map((item) => safeError(item, depth + 1))
   const label = (item) => typeof item === "string" && /^[A-Za-z][A-Za-z0-9._-]{0,79}$/.test(item) ? item : undefined
-  const message = typeof value === "string" ? value : String(value.message ?? "")
+  const schemaIssues = value.issue && schemaIssuePaths(value.issue)
+  // SchemaError.message renders the whole expected schema; words such as apiKey
+  // there do not establish an authentication failure. Do not render it at all.
+  const message = schemaIssues ? "" : typeof value === "string" ? value : String(value.message ?? "")
   const staticMessages = ["Failed to drain Session", "Failed to publish Session execution lifecycle", "failed to reload plugins", "failed to load plugin", "disabled plugin after transform failure"]
-  const category = staticMessages.find((text) => message === text)
+  const category = (schemaIssues ? "schema validation failed" : undefined) ?? staticMessages.find((text) => message === text)
     ?? (/Cannot read properties of (?:undefined|null)/.test(message) ? "Cannot read properties of <nullish>" : undefined)
     ?? (/is not a function/.test(message) ? "<binding> is not a function" : undefined)
     ?? (/before initialization/.test(message) ? "Cannot access <binding> before initialization" : undefined)
@@ -262,6 +265,25 @@ function safeError(value, depth = 0) {
   return {
     type: label(value.type ?? value._tag ?? value.name), code: typeof value.code === "number" ? value.code : label(value.code),
     status: typeof value.status === "number" ? value.status : undefined, message: category,
+    schemaIssues,
     cause: safeError(value.cause ?? value.error ?? value.defect ?? value.reason ?? value.reasons, depth + 1),
   }
+}
+
+function schemaIssuePaths(issue) {
+  const paths = []
+  // Only schema field names used by this fixture are printable; dynamic record
+  // keys (including arbitrary headers/model names) are not diagnostic values.
+  const fields = new Set("providers smoke scripted models settings apiKey auth type key value methodID baseURL model providerID modelID capabilities reasoning supported tools limit context output input encoding transport timeout headerTimeout chunkTimeout package credentials headers body name activation variants time released cost cache read write status enabled id canonical family compatibility".split(" "))
+  const leaves = new Set(["InvalidType", "InvalidValue", "MissingKey", "UnexpectedKey", "Forbidden", "OneOf"])
+  const visit = (node, path = [], depth = 0) => {
+    if (!node || depth > 16 || paths.length === 8) return
+    if (node._tag === "Pointer") {
+      visit(node.issue, [...path, ...node.path.map((part) => typeof part === "number" ? part : fields.has(part) ? part : "<field>")], depth + 1)
+    } else if (node.issue) visit(node.issue, path, depth + 1)
+    else if (node.issues) for (const child of node.issues) visit(child, path, depth + 1)
+    else if (leaves.has(node._tag)) paths.push({ path, code: node._tag })
+  }
+  visit(issue)
+  return paths
 }

@@ -17,7 +17,7 @@ export default Plugin.define({
       ? /^2\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(version)
       : null
     if (!stable || Number(stable[1]) < 3) {
-      throw new Error(`opencode-dynamic-mcp requires stable OpenCode 2.x >=2.3.0; cannot verify instruction safety for version ${JSON.stringify(version)}.`)
+      throw new Error(`opencode-dynamic-mcp requires stable OpenCode 2.x >=2.3.0; received ${JSON.stringify(version)}.`)
     }
     const registrations: { dispose(): Promise<void> }[] = []
     const durable = persistence(ctx.storage)

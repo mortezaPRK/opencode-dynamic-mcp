@@ -153,6 +153,10 @@ test("unrelated top-level text ends an MCP group without consuming the next sour
   const baseline = [{ key: "core/mcp-guidance", text: wrapper(server("A") + server("X", "other")) }]
   const update = `${changed}\n${server("B")}\n\nUnrelated source:\n${server("NOT_MCP", "other")}`
   assert.deepEqual([...fold(baseline, [update]).servers], [["docs", "B"], ["other", "X"]])
+  const captured = parseInstructions(update, eligible)
+  assert.equal(captured.status, "known")
+  assert.deepEqual(captured.entries, [{ name: "docs", body: "B" }])
+  assert.equal(captured.stripped, `${changed}\n\n\nUnrelated source:\n${server("NOT_MCP", "other")}`)
   // A later recognized heading starts a new group within the same combined system message.
   const resumed = `${update}\n\n${changed}\n${server("Y", "other")}`
   assert.deepEqual([...fold(baseline, [resumed]).servers], [["docs", "B"], ["other", "Y"]])
@@ -175,4 +179,38 @@ test("body text remains opaque and blank lines do not end a supported MCP group"
   const body = `\nUnrelated source:\n${changed}\nMCP server instructions are no longer available.\n`
   const update = `${changed}\n${server(body)}\n\n${server("X", "other")}`
   assert.deepEqual([...fold(inventory("A"), [update]).servers], [["docs", body], ["other", "X"]])
+})
+
+test("capture resumes only at recognized MCP headings and preserves unrelated eligible blocks exactly", () => {
+  const unrelated = "<server extra='a>b' name = 'other'>\r\n  NOT_MCP  \r\n</server >"
+  const update = `${changed}\n${server("B")}\n\nUnrelated source:\n${unrelated}\n\n${added}\n${server("Y", "other")}`
+  const parsed = parseInstructions(update, eligible)
+  assert.deepEqual(parsed.entries, [{ name: "docs", body: "B" }, { name: "other", body: "Y" }])
+  assert.equal(parsed.stripped, `${changed}\n\n\nUnrelated source:\n${unrelated}\n\n${added}\n`)
+  assert.equal(parsed.blocks[1].strip, false)
+  assert.deepEqual(parsed.blocks[1].entries, [])
+  assert.equal(parseInstructions(server("standalone"), eligible).stripped, "")
+  const wrapped = `${wrapper(server("A"))}\n\nUnrelated source:\n${unrelated}`
+  assert.equal(parseInstructions(wrapped, eligible).stripped, `\n\nUnrelated source:\n${unrelated}`)
+})
+
+test("multiple complete MCP snapshots in one update are unknown regardless of name overlap", () => {
+  for (const second of [server("B", "other"), server("B"), ""]) {
+    const update = `${wrapper(server("A"))}\n\n${wrapper(second)}`
+    assert.equal(fold(inventory("initial"), [update]).status, "unknown")
+    const parsed = parseInstructions(update, eligible)
+    assert.equal(parsed.status, "known")
+    assert.equal(parsed.stripped, "\n\n")
+  }
+  assert.deepEqual([...fold(inventory("initial"), [wrapper(server("A")), wrapper(server("B", "other"))]).servers], [["other", "B"]])
+})
+
+test("empty removal payloads are unknown even when the heading has no trailing space", () => {
+  const heading = "Instructions for the following MCP servers are no longer available:"
+  for (const suffix of ["", " ", "   \t", ".", " .", "   .", "\n"]) {
+    assert.equal(fold(inventory("A"), [heading + suffix]).status, "unknown", JSON.stringify(suffix))
+  }
+  assert.deepEqual([...fold(inventory("A"), [`${heading} docs.`]).servers], [])
+  assert.deepEqual([...fold([]).servers], [])
+  assert.deepEqual([...fold(inventory("A"), ["MCP server instructions are no longer available."]).servers], [])
 })

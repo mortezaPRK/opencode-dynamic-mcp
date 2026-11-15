@@ -8,7 +8,7 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { test } from "node:test"
-import { scriptedProvider } from "./scripted-provider.mjs"
+import { fixtureKey, scriptedProvider } from "./scripted-provider.mjs"
 
 const repository = fileURLToPath(new URL("../", import.meta.url))
 const registry = "https://registry.npmjs.org"
@@ -22,7 +22,7 @@ test("scripted provider guard rejects current catalog leaks, not unrelated names
     const probe = (system, history = [], description = "Load a skill") => {
       const stub = scriptedProvider(root)
       stub.skillID = "guard-skill"
-      return stub.respond(`${stub.origin}/v1/chat/completions`, { method: "POST", body: JSON.stringify({
+      return stub.respond(`${stub.origin}/v1/chat/completions`, { method: "POST", headers: { authorization: `Bearer ${fixtureKey}` }, body: JSON.stringify({
         model: "scripted", stream: true,
         messages: [{ role: "system", content: system }, ...history],
         tools: [{ type: "function", function: { name: "skill", description, parameters: { type: "object", properties: {} } } }],
@@ -64,7 +64,7 @@ function run(command, args, { timeout = 60_000, onSpawn, ...options }) {
   })
 }
 
-test("installed npm tarball works in the public 2.3.0 embedded host, without credentials", { timeout: 600_000 }, async () => {
+test("installed npm tarball works in the public 2.3.0 embedded host without real credentials", { timeout: 600_000 }, async () => {
   const base = join(tmpdir(), "opencode")
   await mkdir(base, { recursive: true })
   const root = await realpath(await mkdtemp(join(base, "dynamic-mcp-host-")))

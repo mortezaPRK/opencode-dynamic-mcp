@@ -64,7 +64,7 @@ test("only completed successful skill results with current identity and revision
     [{ content: proof("private guidance") }, "error"],
     [{ content: "private guidance" }, "completed"],
     [{ content: proof("old") }, "completed"],
-    [{ content: proof("private guidance").replace("opencode-dynamic-mcp", "mcp-skills") }, "completed"],
+    [{ content: proof("private guidance").replace("opencode-dynamic-mcp", "another-plugin") }, "completed"],
     [{ content: [{ type: "file", text: proof("private guidance") }] }, "completed"],
   ]) {
     await h.after("one", { id }, result, status)

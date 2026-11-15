@@ -7,9 +7,11 @@ export interface ManagedServer {
   namespace: string
   tools: { id: string; name: string; description: string }[]
   guidance?: Guidance
-  /** Observed public catalog state, not an MCP connection epoch. */
-  signature: string
-  generation: number
+  /** Producer definition at our transform boundary, not final display metadata
+   * or a purported MCP connection epoch. Later overlays cannot rebind guards.
+   */
+  producerSignature: string
+  producerGeneration: number
 }
 
 interface CatalogTool {

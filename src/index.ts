@@ -106,7 +106,7 @@ export default Plugin.define({
           changed = true
         }
         for (const name of current) if (!servers.has(name)) {
-          servers.set(name, { id: skillId(name), namespace: serverNamespace(name), tools: [], guidance: await durable.guidance(name), signature: "", generation: 0 })
+          servers.set(name, { id: skillId(name), namespace: serverNamespace(name), tools: [], guidance: await durable.guidance(name), producerSignature: "", producerGeneration: 0 })
           changed = true
         }
         skillNames.clear()
@@ -116,15 +116,10 @@ export default Plugin.define({
           await ctx.skill.reload()
         }
         const tools = await ctx.tool.list()
-        // Observe only the FINAL registry, not intermediate transform reads.
+        // Final metadata owns the displayed skill catalog, not execution guard
+        // generations. A supported later overlay may change description/schema.
         for (const [name, server] of servers) {
           const catalog = tools.filter((tool) => tool.options?.namespace === server.namespace)
-          const signature = catalogSignature(catalog)
-          if (signature !== server.signature) {
-            invalidate(name)
-            server.signature = signature
-            server.generation++
-          }
           server.tools = catalog.map(({ id, name, description }) => ({ id, name, description }))
           for (const tool of catalog) ownership.set(tool.id, name)
         }
@@ -146,14 +141,19 @@ export default Plugin.define({
       for (const [name, server] of servers) {
         const catalog = tools.filter((tool) => tool.options?.namespace === server.namespace)
         const signature = catalogSignature(catalog)
-        const generation = server.generation + (server.signature === signature ? 0 : 1)
+        if (signature !== server.producerSignature) {
+          invalidate(name)
+          server.producerSignature = signature
+          server.producerGeneration++
+        }
+        const generation = server.producerGeneration
         for (const tool of catalog) {
           editor.update(tool.id, (draft) => {
             // State rebuilds from base transforms, never from their old results.
             // One own guard per replay; adapter wrapper identity is irrelevant.
             const execute = draft.execute
             draft.execute = async (input, context) => {
-              if (servers.get(name) !== server || server.generation !== generation || server.signature !== signature
+              if (servers.get(name) !== server || server.producerGeneration !== generation
                 || !allowed(context.sessionID, name)) deny(name)
               return execute(input, context)
             }

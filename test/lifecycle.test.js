@@ -65,10 +65,12 @@ test("concurrent first loads share state, per-session snapshots do not overwrite
   })))
   assert.equal(loads, 1)
   await Promise.all([h.context("one", { docs: "D", mail: "M" }), h.context("two", { docs: "D", mail: "M" })])
+  const docs = (await h.skill(id)).content
+  const mail = (await h.skill(skillId("mail"))).content
   await Promise.all([
-    h.after("one", { id }, { content: proof("D") }),
-    h.after("one", { id: skillId("mail") }, { content: proof("M", "mail") }),
-    h.after("two", { id }, { content: proof("D") }),
+    h.after("one", { id }, { content: docs }),
+    h.after("one", { id: skillId("mail") }, { content: mail }),
+    h.after("two", { id }, { content: docs }),
   ])
   assert.deepEqual(h.storage.get("session/one").active, { docs: revision("D"), mail: revision("M") })
   assert.deepEqual(h.storage.get("session/two").active, { docs: revision("D") })
@@ -204,6 +206,44 @@ test("old plugin reinjections are removed from trusted system text, even after t
     assert.equal(event.messages[0], quotation)
     assert.equal(event.tools?.docs_lookup, undefined)
   }
+  await h.cleanup()
+})
+
+test("split loaded-MCP reinjections use logical text ranges and preserve policies, metadata, and nontext parts", async () => {
+  const h = await host()
+  const metadata = { policy: "keep" }
+  const file = { type: "file", uri: "file:policy", mime: "text/plain" }
+  const loaded = `<loaded_mcp_skill name="${id}">\nold secret body\n</loaded_mcp_skill>`
+  const split = loaded.indexOf("secret")
+  for (const hook of ["context", "compaction", "generate", "title"]) {
+    const system = [{ type: "text", text: `Keep system policy.\n${loaded.slice(0, split)}`, metadata: {
+      experimental: { instructions: [{ key: "core/mcp-guidance", text: mcpText({ docs: "current" }) }] },
+    } }, { type: "text", text: `${loaded.slice(split)}\nKeep final system policy.` }]
+    const content = [
+      { type: "text", text: `Keep message policy.\n${loaded.slice(0, split)}`, metadata }, file,
+      { type: "text", text: `${loaded.slice(split)}\nKeep final message policy.`, metadata },
+    ]
+    const quotation = { role: "user", content }
+    const event = { sessionID: "one", system, messages: [{ role: "system", metadata, content }, quotation],
+      ...(hook === "title" ? {} : { tools: { docs_lookup: {} } }),
+    }
+    await h.fire("session", hook, event)
+    assert.equal(event.system[0].text, "Keep system policy.\n")
+    assert.equal(event.system[1].text, "\nKeep final system policy.")
+    assert.equal(event.system[0].metadata, system[0].metadata)
+    assert.equal(event.messages[0].content[0].text, "Keep message policy.\n")
+    assert.equal(event.messages[0].content[1], file)
+    assert.equal(event.messages[0].content[2].text, "\nKeep final message policy.")
+    assert.equal(event.messages[0].content[0].metadata, metadata)
+    assert.equal(event.messages[1], quotation)
+  }
+  const malformed = { sessionID: "one", system: [{ type: "text", text: "Keep critical policy." }], messages: [
+    { role: "system", content: [{ type: "text", text: `<loaded_mcp_skill name="${id}">` }] },
+    { role: "system", content: [{ type: "text", text: "</loaded_mcp_skill>" }] },
+  ], tools: { docs_lookup: {} } }
+  const original = structuredClone(malformed)
+  await assert.rejects(h.fire("session", "generate", malformed), /Malformed MCP instructions/)
+  assert.deepEqual(malformed, original)
   await h.cleanup()
 })
 

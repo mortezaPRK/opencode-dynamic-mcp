@@ -1,11 +1,11 @@
 import { Plugin } from "@opencode/plugin"
 import { Tool } from "@opencode/schema/tool"
 import { revision, serverNamespace, skillId } from "./core.ts"
-import { marker, persistence, restoreHistory, type Guidance, type SessionState } from "./lifecycle.ts"
+import { persistence, restoreHistory, type Guidance, type SessionState } from "./lifecycle.ts"
 import type { SessionRequest, SessionContext } from "@opencode/plugin/promise/session"
 import { field, prepareInstructions, text } from "./requests.ts"
 import { catalogSignature, generatedSkill, nativeRouting, type ManagedServer } from "./catalog.ts"
-import { readOwnedRevision } from "./proof.ts"
+import { matchesSnapshot, readOwnedRevision } from "./skill-proof.ts"
 
 const resourceHelper = (id: string) => id === "opencode_list_mcp_resources" || id === "opencode_read_mcp_resource"
 
@@ -75,6 +75,12 @@ export default Plugin.define({
       if (!session || deleted.has(id) || disposed || !eventsHealthy || !session.known
         || !session.eligible.has(name) || !servers.get(name)?.tools.length) return
       return session.guidance.get(name)?.revision
+    }
+    const expectedContent = (session: SessionState, name: string) => {
+      const server = servers.get(name)
+      const guidance = session.guidance.get(name)
+      return server && guidance && server.tools.length
+        ? generatedSkill(name, { ...server, guidance }).content : undefined
     }
     const initializing = (name: string): never => {
       throw new Tool.Error({ message: `MCP ${name} is still initializing for this session. Retry after an authoritative context update; this is not an empty capability.` })
@@ -160,6 +166,32 @@ export default Plugin.define({
         : [...servers.keys()]
       for (const name of targets) if (configured.has(name) && !allowed(sessionID, name)) deny(name)
     }
+    // Stock MCP/resource executors assert permission internally before RPC.
+    // Deny only, including late producer snapshots; never upgrade ask or deny.
+    registrations.push(await ctx.permission.hook("evaluate", async (event) => {
+      if (event.effect === "deny" || event.source?.type !== "tool") return
+      await state(event.sessionID)
+      await refresh()
+      let targets: string[]
+      if (event.action === "opencode_list_mcp_resources") {
+        targets = event.resources.filter((name) => configured.has(name))
+      } else if (event.action === "opencode_read_mcp_resource") {
+        const name = field(event.metadata, "server")
+        targets = typeof name === "string" ? [name] : []
+      } else {
+        targets = [...configured].filter((name) => event.action.startsWith(`${serverNamespace(name)}_`))
+        if (targets.length > 1) {
+          event.effect = "deny"
+          event.message = "Cannot determine a unique MCP server for this permission action."
+          return
+        }
+      }
+      const closed = targets.find((name) => configured.has(name) && !allowed(event.sessionID, name))
+      if (closed) {
+        event.effect = "deny"
+        event.message = `Load skill ${skillId(closed)} successfully with current instructions before using ${closed}.`
+      }
+    }))
     const ownership = new Map<string, string>()
     const nativeTransform: Parameters<typeof ctx.tool.transform>[0] = (editor) => {
       const tools = editor.list()
@@ -170,18 +202,20 @@ export default Plugin.define({
             const id = field(input, "id")
             const name = typeof id === "string" ? ownedSkillName(id) : undefined
             if (!name) return execute(input, context)
-            await state(context.sessionID)
+            const session = await state(context.sessionID)
             await refresh()
             const server = servers.get(name)
             const start = loadRevision(context.sessionID, name)
-            if (!server || !start) return initializing(name)
+            const expected = expectedContent(session, name)
+            if (!server || !start || !expected) return initializing(name)
             const generation = server.producerGeneration
             // V2.3's native loader checks permission and prepares a result but
             // writes no session records/events. Validate BEFORE exposing it.
             const result = await execute(input, context)
             await refresh()
             if (servers.get(name) !== server || server.producerGeneration !== generation
-              || loadRevision(context.sessionID, name) !== start || !text(result.content).includes(marker(name, start))) {
+              || loadRevision(context.sessionID, name) !== start || expectedContent(session, name) !== expected
+              || !matchesSnapshot(text(result.content), server.id, start, expected)) {
               throw new Tool.Error({ message: `Skill ${server.id} no longer matches this session's instructions. Retry after a fresh authoritative context update; no skill content was loaded.` })
             }
             return result
@@ -265,8 +299,10 @@ export default Plugin.define({
       if (!name) return false
       const server = servers.get(name)!
       const guidance = session.guidance.get(name)
+      const expected = expectedContent(session, name)
       if (!session.known || !session.eligible.has(name) || !server.tools.length || !guidance
-        || !content.includes(marker(name, guidance.revision)) || session.activation.allows(name, guidance.revision)) return false
+        || !expected || !matchesSnapshot(content, server.id, guidance.revision, expected)
+        || session.activation.allows(name, guidance.revision)) return false
       session.activation.open(name, guidance.revision)
       return true
     }

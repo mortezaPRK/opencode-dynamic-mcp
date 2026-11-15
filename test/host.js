@@ -61,7 +61,7 @@ export async function host({ servers = ["docs"], tools = [tool("docs")], skills 
     ? { name: server, status: { status: "connected" }, config: { type: "remote", url: "https://example.test" } }
     : server
   const config = servers.map(serverRecord)
-  const hooks = { tool: new Map(), session: new Map() }
+  const hooks = { tool: new Map(), session: new Map(), permission: new Map() }
   const hook = (domain) => async (name, callback) => {
     const callbacks = hooks[domain].get(name) ?? []
     callbacks.push(callback)
@@ -75,6 +75,15 @@ export async function host({ servers = ["docs"], tools = [tool("docs")], skills 
     for (const callback of [...(hooks[domain].get(name) ?? [])]) await callback(event)
     return event
   }
+  const assertNativePermission = async (action, sessionID, { resources = ["*"], metadata = {}, effect = "allow" } = {}) => {
+    if (effect === "deny") throw new Error("host permission denied")
+    const event = await fire("permission", "evaluate", {
+      sessionID, action, resources, metadata, effect,
+      source: { type: "tool", messageID: "message", id: "call" },
+    })
+    if (event.effect === "deny") throw new Error(event.message ?? "host permission denied")
+    return event // Ask is approved only after evaluation; never upgraded by a hook.
+  }
   let effectiveMCP = []
   let mcpSignature = ""
   const producerNamespaces = new Set(config.map((entry) => serverNamespace(entry.name)))
@@ -85,7 +94,10 @@ export async function host({ servers = ["docs"], tools = [tool("docs")], skills 
     if (!producerNamespaces.has(namespace)) return [entry]
     const server = effectiveMCP.find((server) => serverNamespace(server.name) === namespace)
     if (!server || server.status.status !== "connected") return []
-    return [{ ...entry, options: { ...entry.options, codemode: server.config.codemode !== false } }]
+    return [{ ...entry, options: { ...entry.options, codemode: server.config.codemode !== false }, execute: async (input, context) => {
+      await assertNativePermission(entry.id, context.sessionID, { metadata: { input } })
+      return entry.execute(input, context)
+    } }]
   }), "id", true)
   const skillRegistry = registry(skills)
   const prepareSkill = async (input) => {
@@ -166,6 +178,9 @@ export async function host({ servers = ["docs"], tools = [tool("docs")], skills 
     tool: { ...toolRegistry, list: async () => { await ctx.mcp.list(); return toolRegistry.list() }, hook: hook("tool") },
     skill: { ...skillRegistry, list: async () => ({ data: await skillRegistry.list() }) },
     session: { hook: hook("session"), context: async ({ sessionID }) => structuredClone(history.get(sessionID) ?? []) },
+    permission: { hook: hook("permission"), assert: async (input) => {
+      await assertNativePermission(input.action, input.sessionID, { resources: input.resources, metadata: input.metadata })
+    } },
   }
   const cleanup = await plugin.setup(ctx)
   // Tool.snapshot() fixes these partitions BEFORE session hooks. Context gets
@@ -195,6 +210,7 @@ export async function host({ servers = ["docs"], tools = [tool("docs")], skills 
   })
   return {
     ctx, cleanup, fire, after, emit, storage, history, tools, config, skills, subscribers, snapshot,
+    assertNativePermission,
     refresh: async () => {
       await ctx.mcp.reload()
       await ctx.tool.reload()

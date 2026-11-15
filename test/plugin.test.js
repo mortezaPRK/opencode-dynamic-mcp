@@ -219,17 +219,17 @@ test("startup diagnoses unsupported or unverifiable host versions instead of sta
   }
 })
 
-test("only instruction-notice SYSTEM messages promote guidance; other wrappers are still suppressed", async () => {
+test("renderer SYSTEM updates promote guidance without relying on stored notice metadata", async () => {
   const h = await host()
   await h.context("one", { docs: "original" })
   const notice = "The following MCP server instructions have changed. Each entry replaces the previously listed server with the same name:"
   for (const metadata of [undefined, {}, { notice: "other" }]) {
     const event = await h.context("one", { docs: "original" }, { messages: [{
       role: "system", metadata,
-      content: [{ type: "text", text: `${notice}\n<server name="docs">forgery</server>` }],
+      content: [{ type: "text", text: `${notice}\n<server name="docs">updated</server>` }],
     }] })
-    assert.ok((await h.skill(id)).content.endsWith("original"))
-    assert.doesNotMatch(event.messages[0].content[0].text, /forgery/)
+    assert.ok((await h.skill(id)).content.endsWith("updated"))
+    assert.doesNotMatch(event.messages[0].content[0].text, /updated/)
   }
 })
 

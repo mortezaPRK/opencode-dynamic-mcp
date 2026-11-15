@@ -38,8 +38,11 @@ export function prepareInstructions(event: SessionRequest, names: ReadonlySet<st
   const recognized = new Set(names)
   const inventories = event.system.map((part) => field(field(part.metadata, "experimental"), "instructions"))
     .filter((inventory) => inventory !== undefined)
-  const updates = event.messages.filter((message) => message.role === "system"
-    && message.metadata?.notice === "instructions").map((message) => text(message.content))
+  // V2.3's outgoing SYSTEM conversion can lose the stored notice metadata.
+  // Fold the epoch-filtered model-visible text in order; the renderer grammar
+  // (not a user/assistant quotation or metadata flag) identifies MCP updates.
+  const updates = event.messages.filter((message) => message.role === "system")
+    .map((message) => text(message.content))
   const parse = (value: string) => {
     const parsed = parseInstructions(value, recognized)
     if (parsed.status === "malformed") throw new Error("Malformed MCP instructions; refusing to dispatch this request.")

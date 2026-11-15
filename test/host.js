@@ -1,28 +1,36 @@
-/** Small model-free host: lazy registry replay, disposal, and stable tool snapshots. */
+/** Model-free host: immutable replay plus V2.3 Promise-adapter executor wrapping. */
 import plugin from "../src/index.ts"
+import { serverNamespace } from "../src/core.ts"
 
-function registry(source, key = "id") {
+function registry(source, key = "id", promiseTools = false) {
   const transforms = []
   let cached
+  // adapter.ts promiseExecutor() constructs a fresh wrapper on EVERY public
+  // list/editor.list/editor.get/editor.update read, even without a registry edit.
+  const read = (entry) => !entry || !promiseTools ? entry : {
+    ...entry, execute: (input, context) => entry.execute(input, context),
+  }
   const invalidate = async () => { cached = undefined }
   const list = async () => {
-    if (cached) return cached
-    const entries = new Map(source.map((entry) => [entry[key], { ...entry }]))
+    if (cached) return cached.map(read)
+    const entries = new Map((typeof source === "function" ? source() : source).map((entry) => [entry[key], { ...entry }]))
     const editor = {
-      list: () => [...entries.values()],
-      get: (id) => entries.get(id),
+      list: () => [...entries.values()].map(read),
+      get: (id) => read(entries.get(id)),
       add: (entry) => entries.set(entry[key], { ...entry }),
       update: (id, update) => {
         if (!entries.has(id)) return
-        const draft = { ...entries.get(id) }
+        const current = entries.get(id)
+        const draft = read({ ...current, options: current.options && { ...current.options } })
         update(draft)
-        entries.set(id, draft)
+        const execute = draft.execute
+        entries.set(id, !promiseTools ? draft : { ...draft, execute: (input, context) => execute(input, context) })
       },
       remove: (id) => entries.delete(id),
     }
     for (const transform of transforms) transform(editor)
     cached = [...entries.values()]
-    return cached
+    return cached.map(read)
   }
   return {
     list, reload: invalidate,
@@ -66,7 +74,18 @@ export async function host({ servers = ["docs"], tools = [tool("docs")], skills 
     for (const callback of [...(hooks[domain].get(name) ?? [])]) await callback(event)
     return event
   }
-  const toolRegistry = registry(tools)
+  let effectiveMCP = []
+  let mcpSignature = ""
+  const producerNamespaces = new Set(config.map((entry) => serverNamespace(entry.name)))
+  // Faithful MCP producer: discovery copies config.codemode before the tool
+  // registry / snapshot exists, not as a context-time repair of captured tools.
+  const toolRegistry = registry(() => tools.flatMap((entry) => {
+    const namespace = entry.options?.namespace
+    if (!producerNamespaces.has(namespace)) return [entry]
+    const server = effectiveMCP.find((server) => serverNamespace(server.name) === namespace)
+    if (!server || server.status.status !== "connected") return []
+    return [{ ...entry, options: { ...entry.options, codemode: server.config.codemode !== false } }]
+  }), "id", true)
   const skillRegistry = registry(skills)
   const mcpRegistry = registry(config, "name")
   const subscribers = new Set()
@@ -106,24 +125,57 @@ export async function host({ servers = ["docs"], tools = [tool("docs")], skills 
     },
     mcp: {
       list: async () => {
-        await mcpRegistry.list()
+        effectiveMCP = await mcpRegistry.list()
+        for (const server of effectiveMCP) producerNamespaces.add(serverNamespace(server.name))
+        const signature = JSON.stringify(effectiveMCP)
+        if (signature !== mcpSignature) {
+          mcpSignature = signature
+          await toolRegistry.reload()
+        }
         return { data: config }
       },
       transform: (callback) => mcpRegistry.transform((editor) => callback({
         list: () => editor.list().map((entry) => [entry.name, entry.config]),
+        get: (name) => editor.get(name)?.config,
+        update: (name, update) => editor.update(name, (entry) => {
+          entry.config = { ...entry.config }
+          update(entry.config)
+        }),
       })),
       reload: mcpRegistry.reload,
     },
-    tool: { ...toolRegistry, hook: hook("tool") },
+    tool: { ...toolRegistry, list: async () => { await ctx.mcp.list(); return toolRegistry.list() }, hook: hook("tool") },
     skill: { ...skillRegistry, list: async () => ({ data: await skillRegistry.list() }) },
     session: { hook: hook("session"), context: async ({ sessionID }) => structuredClone(history.get(sessionID) ?? []) },
   }
   const cleanup = await plugin.setup(ctx)
+  // Tool.snapshot() fixes these partitions BEFORE session hooks. Context gets
+  // copies of definitions only, not the captured Code Mode inventory/executors.
+  const snapshot = async ({ codeModeEnabled = true } = {}) => {
+    const inventory = await ctx.tool.list()
+    const native = new Map(inventory.filter((entry) => !codeModeEnabled || entry.options?.codemode === false)
+      .map((entry) => [entry.id, entry]))
+    const codeMode = new Map(inventory.filter((entry) => entry.options?.codemode !== false)
+      .map((entry) => [entry.id, entry]))
+    return {
+      native, codeMode,
+      get definitions() {
+        return {
+          ...Object.fromEntries([...native].map(([id, entry]) => [id, {
+            description: entry.description, input: structuredClone(entry.input),
+          }])),
+          ...(codeModeEnabled ? { execute: { description: "Run JavaScript in a confined Code Mode runtime.", input: {
+            type: "object", properties: { code: { type: "string" } }, required: ["code"],
+          } } } : {}),
+        }
+      },
+    }
+  }
   const after = (sessionID, input, result, status = "completed") => fire("tool", "execute.after", {
     sessionID, tool: "skill", input, status, result,
   })
   return {
-    ctx, cleanup, fire, after, emit, storage, history, tools, config, skills, subscribers,
+    ctx, cleanup, fire, after, emit, storage, history, tools, config, skills, subscribers, snapshot,
     refresh: async () => {
       await ctx.mcp.reload()
       await ctx.tool.reload()
@@ -137,7 +189,7 @@ export async function host({ servers = ["docs"], tools = [tool("docs")], skills 
         system: [{ type: "text", text: `ordinary system\n${mcpText(entries)}`, metadata: {
           experimental: { instructions: [{ key: "core/mcp-guidance", text: mcpText(entries) }] },
         } }],
-        messages: [], tools: Object.fromEntries((await ctx.tool.list()).map((tool) => [tool.id, tool])),
+        messages: [], tools: (await snapshot()).definitions,
         ...extra,
       }
       return fire("session", "context", event)

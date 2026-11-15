@@ -22,15 +22,19 @@ export function scriptedProvider(root) {
       assert.ok(step <= 3, "unexpected extra model request (including retries or auxiliary generation)")
       const tools = body.tools ?? []
       const native = tools.filter((tool) => tool.type === "function")
-      const payload = JSON.stringify(body)
-      const system = JSON.stringify(body.messages.filter((message) => message.role === "system"))
-      assert.ok(!payload.includes("tools.docs") && !/namespace:\s*docs\b/i.test(payload), "fixture must never leak through the Code Mode catalog")
+      // Only current system instructions and tool definitions are authoritative;
+      // historical assistant/tool text may legitimately quote an older catalog.
+      const system = strings(body.messages.filter((message) => message.role === "system").map((message) => message.content)).join("\n")
+      const catalog = [system, ...strings(tools)].join("\n")
+      assert.ok(!/\btools\s*(?:\.\s*docs\b|\[\s*["']docs["']\s*\])/.test(catalog)
+        && !/\bnamespace\s*(?::\s*)?docs(?=\s|\{|$)/i.test(catalog)
+        && !/^\s*[-*]\s+docs\s+\(\s*\d+\s+tools?\b[^)\r\n]*\)/m.test(catalog), "fixture must never leak through the Code Mode catalog")
       const calls = await readFile(join(root, "fixture.calls"), "utf8")
       let delta
       let finish
       if (step === 1) {
         assert.equal(typeof stub.skillID, "string")
-        assert.ok(!payload.includes(secret), "closed provider payload must not contain MCP instructions")
+        assert.ok(!catalog.includes(secret), "closed provider payload must not contain MCP instructions")
         assert.ok(!native.some((tool) => tool.function.name === "docs_ping"), "closed provider payload must not expose the fixture schema")
         assert.ok(!JSON.stringify(tools).includes("SMOKE_PING_SCHEMA"), "closed schema must be absent, not merely renamed")
         assert.ok(native.some((tool) => tool.function.name === "skill"), "native skill tool must be available")
@@ -70,4 +74,9 @@ export function scriptedProvider(root) {
 
 function toolCall(id, name, input) {
   return { tool_calls: [{ index: 0, id, type: "function", function: { name, arguments: JSON.stringify(input) } }] }
+}
+
+function strings(value) {
+  if (typeof value === "string") return [value]
+  return value && typeof value === "object" ? Object.values(value).flatMap(strings) : []
 }

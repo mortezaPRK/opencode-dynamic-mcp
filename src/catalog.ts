@@ -1,5 +1,5 @@
 import { Skill } from "@opencode/plugin"
-import { describe } from "./core.ts"
+import { describe, revision } from "./core.ts"
 import { marker, type Guidance } from "./lifecycle.ts"
 
 export interface ManagedServer {
@@ -7,7 +7,34 @@ export interface ManagedServer {
   namespace: string
   tools: { id: string; name: string; description: string }[]
   guidance?: Guidance
+  /** Observed public catalog state, not an MCP connection epoch. */
+  signature: string
+  generation: number
 }
+
+interface CatalogTool {
+  id: string
+  name: string
+  description: string
+  input: unknown
+  output?: unknown
+  freeform?: unknown
+  options?: { namespace?: string; codemode?: boolean }
+}
+
+/** MCP metadata is JSON. Ignore executors: the Promise adapter rewraps every read. */
+export function toolSignature(tool: CatalogTool): string {
+  return revision(JSON.stringify({
+    id: tool.id, name: tool.name, description: tool.description,
+    input: tool.input, output: tool.output, freeform: tool.freeform,
+    options: { ...tool.options, codemode: false },
+  }, (_key, value: unknown) => value !== null && typeof value === "object" && !Array.isArray(value)
+    ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0))
+    : value))
+}
+
+export const catalogSignature = (tools: readonly CatalogTool[]) =>
+  revision(JSON.stringify(tools.map((tool) => [tool.id, toolSignature(tool)] as const).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)))
 
 export const nativeRouting = (name: string, server: ManagedServer) =>
   `Use native tools for ${name}, not execute. Tool IDs: ${server.tools.map((tool) => tool.id).join(", ")}.\nThe native routing above supersedes any injected Code Mode routing below.`

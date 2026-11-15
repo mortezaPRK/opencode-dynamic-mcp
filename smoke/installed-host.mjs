@@ -64,7 +64,7 @@ const assertOffline = () => {
 // transport does not use global fetch. npm installation has already finished.
 globalThis.fetch = denyFetch
 const { OpenCode } = await import("@opencode/sdk")
-const startupLogs = { warnings: 0, errors: 0, normalizationDiagnostics: 0, pluginLoadFailures: 0 }
+const startupLogs = { warnings: 0, errors: 0, normalizationDiagnostics: 0, pluginLoadFailures: 0, records: [] }
 const host = await OpenCode.create({
   // The SDK defaults ctx.app.version to "unknown", not its package version.
   app: { name: "opencode", version: sdk.version, channel: "stable" },
@@ -74,6 +74,9 @@ const host = await OpenCode.create({
     if (entry.level === "error" || entry.level === "fatal") startupLogs.errors++
     if (entry.message === "configuration normalization diagnostic") startupLogs.normalizationDiagnostics++
     if (entry.message === "failed to load plugin") startupLogs.pluginLoadFailures++
+    if (startupLogs.records.length < 8) startupLogs.records.push(safeError({
+      message: entry.message, cause: entry.cause ?? entry.attributes?.cause ?? entry.attributes?.error ?? entry.attributes,
+    }))
   } },
   models: { fetch: false },
   database: { path: join(root, "state", "host.sqlite") },
@@ -117,6 +120,10 @@ let configSummary
 let servers
 let skills
 let plugins
+let turn
+let turnState
+let transcript
+let scriptedModelAvailable
 try {
   const entries = await host.config.get({ location }, { signal: AbortSignal.timeout(5000) })
   const documents = entries.filter((entry) => entry.type === "document")
@@ -155,10 +162,14 @@ try {
   await host.experimental.session.skill({ sessionID: session.id, id: generated.id, resume: false })
   const messages = await host.message.list({ sessionID: session.id, type: "skill" })
   assert.ok(messages.data.some((message) => message.type === "skill" && message.skill === generated.id && message.text === generated.content), "native load route must persist the exact skill content")
+  phase = "model-selection"
+  const available = await host.model.list({ location }, { signal: AbortSignal.timeout(5000) })
+  scriptedModelAvailable = available.data.some((model) => model.providerID === "smoke" && model.id === "scripted")
+  assert.ok(scriptedModelAvailable, "public model catalog must expose the configured keyless scripted model")
   phase = "scripted-prompt"
   stub.skillID = generated.id
   // Fresh session: no attachment, API skill load, direct context hook or manual activation.
-  const turn = await host.sessions.create({
+  turn = await host.sessions.create({
     location, title: "Deterministic native MCP activation regression",
     model: { providerID: "smoke", id: "scripted" },
     permissions: [{ action: "*", resource: "*", effect: "allow" }],
@@ -166,13 +177,15 @@ try {
   await host.sessions.prompt({ sessionID: turn.id, text: "Run the deterministic fixture check." }, { signal: AbortSignal.timeout(5000) })
   const turnDeadline = performance.now() + 30_000
   const turnOptions = { signal: AbortSignal.timeout(30_000) }
-  let transcript
   let completed = false
   do {
     assert.equal(stub.failure, undefined, "scripted provider payload assertion failed")
     transcript = (await host.message.list({ sessionID: turn.id, order: "asc" }, turnOptions)).data
+    turnState = await host.sessions.get({ sessionID: turn.id }, turnOptions)
+    assert.ok(turnState.outcome !== "failed" && turnState.outcome !== "interrupted", "ordinary SDK execution terminated unsuccessfully")
+    // Failures before the first assistant step are recorded on idle messages.
+    assert.ok(transcript.every((message) => !message.error), "ordinary SDK transcript contains an execution error")
     const assistants = transcript.filter((message) => message.type === "assistant")
-    assert.ok(assistants.every((message) => !message.error), "ordinary SDK execution must not fail")
     completed = assistants.some((message) => message.finish === "stop" && message.content.some((part) => part.type === "text" && part.text === "OK"))
     if (completed) break
     await delay(50)
@@ -187,12 +200,30 @@ try {
   assert.equal(await readFile(join(root, "fixture.calls"), "utf8"), "1")
   assertOffline()
 } catch (error) {
+  const turnEvents = []
+  let eventReadError
+  if (turn) {
+    try {
+      // Public durable replay avoids losing an early failure to subscription timing.
+      for await (const event of host.experimental.session.log({ sessionID: turn.id, follow: false }, { signal: AbortSignal.timeout(2000) })) {
+        if (["session.execution.started", "session.execution.failed", "session.execution.succeeded", "session.execution.interrupted", "session.step.failed", "session.tool.failed"].includes(event.type)) {
+          turnEvents.push({ type: event.type, error: event.data?.error && safeError(event.data.error) })
+          if (turnEvents.length === 12) break
+        }
+      }
+    } catch (failure) { eventReadError = safeError(failure) }
+  }
   console.error("Embedded startup diagnostics:", JSON.stringify({
-    phase, sdk: sdk.version, config: configSummary, blockedFetches, scriptedRequests: stub.requests,
+    phase, sdk: sdk.version, config: configSummary, blockedFetches, scriptedRequests: stub.requests, scriptedModelAvailable,
     fixtureProcessStarted: await lstat(join(root, "fixture.pid")).then(() => true, () => false),
     fixtureStatus: servers?.data.find((server) => server.name === "docs")?.status.status ?? "not-listed",
     pluginState: plugins?.data.find((plugin) => plugin.id === "opencode-dynamic-mcp")?.state.status ?? "not-listed",
     generatedSkills: skills?.data.filter((skill) => skill.path.startsWith("skill://opencode-dynamic-mcp/")).length ?? 0,
+    turn: turnState && { outcome: turnState.outcome, busy: !!turnState.time.busy, idle: !!turnState.time.idle,
+      expectedModel: turnState.model?.providerID === "smoke" && turnState.model?.id === "scripted" },
+    messageTypes: transcript?.map((message) => message.type),
+    messageErrors: transcript?.filter((message) => message.error).map((message) => ({ type: message.type, error: safeError(message.error) })),
+    turnEvents, eventReadError,
     logs: startupLogs,
   }))
   throw error
@@ -209,3 +240,28 @@ assert.equal(await readFile(join(root, "fixture.stopped"), "utf8"), "stopped")
 // Recheck after teardown: SDK background failures must not hide a forbidden call.
 assertOffline()
 console.log("Embedded host: installed plugin, native skill route and deterministic 3-step provider-payload/MCP execution passed; no real-provider traffic:", JSON.stringify(blockedFetches))
+
+// Never print arbitrary messages, stacks, response bodies, headers or configuration.
+// Preserve error names/codes and only recognized static message categories.
+function safeError(value, depth = 0) {
+  if (!value || depth > 4) return undefined
+  if (Array.isArray(value)) return value.slice(0, 3).map((item) => safeError(item, depth + 1))
+  const label = (item) => typeof item === "string" && /^[A-Za-z][A-Za-z0-9._-]{0,79}$/.test(item) ? item : undefined
+  const message = typeof value === "string" ? value : String(value.message ?? "")
+  const staticMessages = ["Failed to drain Session", "Failed to publish Session execution lifecycle", "failed to reload plugins", "failed to load plugin", "disabled plugin after transform failure"]
+  const category = staticMessages.find((text) => message === text)
+    ?? (/Cannot read properties of (?:undefined|null)/.test(message) ? "Cannot read properties of <nullish>" : undefined)
+    ?? (/is not a function/.test(message) ? "<binding> is not a function" : undefined)
+    ?? (/before initialization/.test(message) ? "Cannot access <binding> before initialization" : undefined)
+    ?? (/No model.*(?:available|selected)|Model (?:unavailable|not found)|Cannot initialize/i.test(message) ? "model configuration or selection failed" : undefined)
+    ?? (/credential|api.?key|authentication/i.test(message) ? "credential resolution failed" : undefined)
+    ?? (/schema|decode|parse|Expected |Invalid input/i.test(message) ? "schema or input validation failed" : undefined)
+    ?? (/Load skill .* before using|still initializing|instruction.*(?:evidence|markup)/i.test(message) ? "MCP activation or instruction evidence rejected" : undefined)
+    ?? (/sqlite|database|SQLITE_|SqlError/.test(message) ? "database operation failed" : undefined)
+    ?? "<unclassified message redacted>"
+  return {
+    type: label(value.type ?? value._tag ?? value.name), code: typeof value.code === "number" ? value.code : label(value.code),
+    status: typeof value.status === "number" ? value.status : undefined, message: category,
+    cause: safeError(value.cause ?? value.error ?? value.defect ?? value.reason ?? value.reasons, depth + 1),
+  }
+}

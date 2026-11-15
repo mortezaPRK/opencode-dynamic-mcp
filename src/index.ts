@@ -2,6 +2,9 @@ import { Plugin, Skill } from "@opencode/plugin"
 import { Tool } from "@opencode/schema/tool"
 import { Activation, describe, revision, serverNamespace, skillId } from "./core.ts"
 import { parseInstructions, reconstructInstructions } from "./instructions.ts"
+import { matchesSnapshot } from "./skill-proof.ts"
+import { joinTextParts, stripTextParts } from "./request-text.ts"
+import type { SessionContext, SessionRequest } from "@opencode/plugin/promise/session"
 
 interface Guidance {
   body: string
@@ -33,6 +36,8 @@ function text(value: unknown): string {
 
 const marker = (name: string, rev: string) => `[opencode-dynamic-mcp-revision:${skillId(name)}:${rev}]`
 const resourceHelper = (id: string) => id === "opencode_list_mcp_resources" || id === "opencode_read_mcp_resource"
+const getExpectedSkillContent = (name: string, guidance: Guidance, toolIDs: readonly string[]) =>
+  `${marker(name, guidance.revision)}\nUse native tools for ${name}, not execute. Tool IDs: ${[...toolIDs].sort().join(", ")}.\nThe native routing above supersedes any injected Code Mode routing below.\n\n${guidance.body}`
 
 /** Initial adapter for the public OpenCode 2.3.0 contract. */
 export default Plugin.define({
@@ -74,11 +79,12 @@ export default Plugin.define({
       eligible: Set<string>
       known: boolean
       recognized: Set<string>
+      expected: Map<string, string>
     }>()
     const state = (id: string) => {
       let session = sessions.get(id)
       if (!session) {
-        session = { activation: new Activation(), guidance: new Map(), eligible: new Set(), known: false, recognized: new Set() }
+        session = { activation: new Activation(), guidance: new Map(), eligible: new Set(), known: false, recognized: new Set(), expected: new Map() }
         sessions.set(id, session)
       }
       return session
@@ -111,15 +117,46 @@ export default Plugin.define({
       for (const name of targets) if (servers.has(name) && !allowed(sessionID, name)) deny(name)
     }
     await refreshConnections()
+    // Native V2 MCP producers assert permission internally before any RPC.
+    // This deny-only gate also protects executors captured from later producers,
+    // independently of transform order. Configured host denies bypass hooks;
+    // allowed/ask decisions are never upgraded here.
+    registrations.push(await ctx.permission.hook("evaluate", async (event) => {
+      if (event.effect === "deny" || event.source?.type !== "tool") return
+      await refreshConnections()
+      let targets: string[]
+      if (event.action === "opencode_list_mcp_resources") {
+        targets = event.resources.filter((name) => servers.has(name))
+      } else if (event.action === "opencode_read_mcp_resource") {
+        const name = field(event.metadata, "server")
+        targets = typeof name === "string" ? [name] : []
+      } else {
+        // Ambiguous namespace prefixes are deliberately deny-only: permission
+        // actions cannot disambiguate colliding effective names in old snapshots.
+        targets = [...servers].filter(([, server]) => event.action.startsWith(`${server.namespace}_`)).map(([name]) => name)
+        if (targets.length > 1) {
+          event.effect = "deny"
+          event.message = "Cannot determine a unique MCP server for this permission action."
+          return
+        }
+      }
+      const closed = targets.find((name) => servers.has(name) && !allowed(event.sessionID, name))
+      if (closed) {
+        event.effect = "deny"
+        event.message = `Load skill ${skillId(closed)} successfully with current instructions before using ${closed}.`
+      }
+    }))
     const ownership = new Map<string, string>()
     const owner = (namespace: string | undefined) => [...servers].find(([name, server]) =>
       configured.has(name) && server.namespace === namespace)
       ?? [...servers].find(([, server]) => server.namespace === namespace)
+    type Executor = Awaited<ReturnType<Plugin.Context["tool"]["list"]>>[number]["execute"]
+    const originals = new WeakMap<Executor, Executor>()
     const nativeTransform: Parameters<Plugin.Context["tool"]["transform"]>[0] = (editor) => {
       for (const tool of editor.list()) {
         if (tool.id === "skill") {
           editor.update(tool.id, (draft) => {
-            const execute = draft.execute
+            const execute = originals.get(draft.execute) ?? draft.execute
             draft.execute = async (input, context) => {
               const entry = [...servers].find(([, server]) => server.id === field(input, "id"))
               if (!entry) return execute(input, context)
@@ -127,7 +164,8 @@ export default Plugin.define({
               await refreshConnections()
               const session = state(context.sessionID)
               const start = session.guidance.get(name)?.revision
-              if (!start || !session.known || !session.eligible.has(name) || !server.connected || !server.tools.length) {
+              const expected = session.expected.get(name)
+              if (!start || !expected || !session.known || !session.eligible.has(name) || !server.connected || !server.tools.length) {
                 throw new Tool.Error({ message: `MCP ${name} is still initializing for this session. Retry after an authoritative context update; this is not an empty capability.` })
               }
               // V2.3.0's native skill executor only checks permission, prepares
@@ -137,21 +175,24 @@ export default Plugin.define({
               const result = await execute(input, context)
               await refreshConnections()
               if (!session.known || !session.eligible.has(name) || session.guidance.get(name)?.revision !== start
-                || !server.connected || !server.tools.length || !text(result.content).includes(marker(name, start))) {
+                || session.expected.get(name) !== expected || !server.connected || !server.tools.length
+                || !matchesSnapshot(text(result.content), server.id, start, expected)) {
                 throw new Tool.Error({ message: `Skill ${server.id} no longer matches this session's instructions. Retry after a fresh authoritative context update; no skill content was loaded.` })
               }
               return result
             }
+            originals.set(draft.execute, execute)
           })
           continue
         }
         if (resourceHelper(tool.id)) {
           editor.update(tool.id, (draft) => {
-            const execute = draft.execute
+            const execute = originals.get(draft.execute) ?? draft.execute
             draft.execute = async (input, context) => {
               await guardResources(context.sessionID, input)
               return execute(input, context)
             }
+            originals.set(draft.execute, execute)
           })
           continue
         }
@@ -161,12 +202,13 @@ export default Plugin.define({
         editor.update(tool.id, (draft) => {
           // Keep unrelated and future host options, including pinned, verbatim.
           draft.options = { ...draft.options, codemode: false } as typeof draft.options
-          const execute = draft.execute
+          const execute = originals.get(draft.execute) ?? draft.execute
           draft.execute = async (input, context) => {
             await refreshConnections()
             if (!allowed(context.sessionID, name)) deny(name)
             return execute(input, context)
           }
+          originals.set(draft.execute, execute)
         })
       }
     }
@@ -199,7 +241,7 @@ export default Plugin.define({
           path: Skill.Info.fields.path.make(`skill://opencode-dynamic-mcp/${server.id}`),
           content: pending
             ? `MCP ${name} is still initializing. This is NOT an empty capability declaration and does NOT activate tools. Retry this skill after the next authoritative context update; do not guess tool names.`
-            : `${marker(name, guidance.revision)}\nUse native tools for ${name}, not execute. Tool IDs: ${server.tools.map((tool) => tool.id).join(", ")}.\nThe native routing above supersedes any injected Code Mode routing below.\n\n${guidance.body}`,
+            : getExpectedSkillContent(name, guidance, server.tools.map((tool) => tool.id)),
         })
       }
     }))
@@ -211,8 +253,9 @@ export default Plugin.define({
         await refreshConnections()
         // MCP catalog producers may append transforms after ours. Replay the
         // guards last, without comparing Promise API executor identities.
-        await toolRegistration.dispose()
+        const previous = toolRegistration
         toolRegistration = await ctx.tool.transform(nativeTransform)
+        await previous.dispose()
         const next = collectCatalog(await ctx.tool.list())
         if (next !== catalog) {
           catalog = next
@@ -246,26 +289,29 @@ export default Plugin.define({
       const session = state(event.sessionID)
       const guidance = session.guidance.get(name)
       if (!session.known || !session.eligible.has(name) || !server.connected || !server.tools.length || !guidance) return
-      if (text(event.result.content).includes(marker(name, guidance.revision))) {
+      const expected = session.expected.get(name)
+      if (expected && matchesSnapshot(text(event.result.content), server.id, guidance.revision, expected)) {
         session.activation.open(name, guidance.revision)
       }
     }))
-    registrations.push(await ctx.session.hook("context", async (event) => {
+    const rewrite = async (event: SessionRequest & { tools?: SessionContext["tools"] }, primary: boolean) => {
       const session = state(event.sessionID)
       // Revoke request authority before validation: a rejected request must not
       // leave an older executable snapshot authorized by the previous request.
-      session.known = false
-      session.eligible = new Set()
-      await refreshCatalog()
+      if (primary) {
+        session.known = false
+        session.eligible = new Set()
+        await refreshCatalog()
+      }
       // Use the ORIGINAL request inventory before hiding closed tools. Missing
       // tools reflect this request's permissions, not global server removal.
-      const eligible = new Set([...ownership].filter(([id, name]) =>
-        Object.hasOwn(event.tools, id) && servers.get(name)?.connected).map(([, name]) => name))
+      const eligible = event.tools ? new Set([...ownership].filter(([id, name]) =>
+        Object.hasOwn(event.tools!, id) && servers.get(name)?.connected).map(([, name]) => name)) : new Set(session.eligible)
       const inventories = event.system.map((part) => field(field(part.metadata, "experimental"), "instructions"))
         .filter((inventory) => inventory !== undefined)
       const updates = event.messages.filter((message) => message.role === "system"
         && message.metadata?.notice === "instructions")
-        .map((message) => text(message.content))
+        .map((message) => joinTextParts(message.content))
       // Recognition is not authorization. Disabled, pending and historical
       // servers still need suppression, even when absent from request tools.
       const recognized = new Set([...configured, ...session.recognized])
@@ -305,23 +351,24 @@ export default Plugin.define({
       const snapshot = reconstructInstructions(inventories.length === 1 ? inventories[0] : undefined, updates, recognized)
       // Prepare every policy edit before committing any edits or promoting
       // guidance. Never use the malformed parser sentinel as replacement text.
-      const system = event.system.map((part) => ({ ...part, text: parse(part.text).stripped }))
+      const system = stripTextParts(event.system, recognized)
       const messages = event.messages.map((message) => message.role !== "system" ? message : {
         ...message,
-        content: message.content.map((part) => part.type !== "text" ? part : {
-          ...part, text: parse(part.text).stripped,
-        }),
+        content: stripTextParts(message.content, recognized),
       })
-      session.recognized = recognized
-      session.known = snapshot.status === "known"
+      if (primary) {
+        session.recognized = recognized
+        session.known = snapshot.status === "known"
+      }
       let changed = false
-      if (snapshot.status === "known") {
+      if (primary && snapshot.status === "known") {
         session.eligible = eligible
         for (const name of eligible) {
           const body = snapshot.servers.get(name) ?? ""
           const guidance = { body, revision: revision(body) }
           session.guidance.set(name, guidance)
           const server = servers.get(name)!
+          session.expected.set(name, getExpectedSkillContent(name, guidance, server.tools.map((tool) => tool.id)))
           if (server.guidance?.revision !== guidance.revision) {
             server.guidance = guidance
             changed = true
@@ -332,11 +379,15 @@ export default Plugin.define({
       // Strip only trusted system text; user/assistant quotations are not evidence.
       event.system = system
       event.messages = messages
-      for (const [id, name] of ownership) if (!allowed(event.sessionID, name)) delete event.tools[id]
+      if (event.tools) for (const [id, name] of ownership) if (!eligible.has(name) || !allowed(event.sessionID, name)) delete event.tools[id]
       const active = [...eligible].filter((name) => allowed(event.sessionID, name))
       if (active.length) event.system.push({ type: "text", text: active.map((name) =>
         `<loaded_mcp_skill name="${skillId(name)}">\n${session.guidance.get(name)!.body}\n</loaded_mcp_skill>`).join("\n") })
-    }))
+    }
+    registrations.push(await ctx.session.hook("context", (event) => rewrite(event, true)))
+    registrations.push(await ctx.session.hook("generate", (event) => rewrite(event, false)))
+    registrations.push(await ctx.session.hook("compaction", (event) => rewrite(event, false)))
+    registrations.push(await ctx.session.hook("title", (event) => rewrite(event, false)))
     return async () => {
       await refreshing
       await toolRegistration.dispose()

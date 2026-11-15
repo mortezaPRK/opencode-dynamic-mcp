@@ -77,7 +77,7 @@ test("only completed successful skill results with current identity and revision
   }
   await h.after("one", { id: "other" }, { content: proof("private guidance") })
   await assert.rejects(h.call("one", "docs_lookup"), /Load skill/)
-  await h.after("one", { id }, { content: [{ type: "text", text: proof("private guidance") }] })
+  await h.after("one", { id }, { content: [{ type: "text", text: (await h.skill(id)).content }] })
   await h.call("one", "docs_lookup")
 })
 
@@ -595,4 +595,203 @@ test("raw skill executors guard generated IDs without blocking unrelated native 
   assert.match((await skill.execute(input, context)).content, /ordinary skill policy/)
   assert.equal(attempts, 1)
   await assert.rejects(h.call("one", "docs_lookup"), /Load skill/)
+})
+
+test("quoted current proofs cannot return a different session's body or activate stale after-hook results", async () => {
+  const h = await host()
+  await h.context("one", { docs: "session A body" })
+  const expectedA = (await h.skill(id)).content
+  await h.context("two", { docs: `session B body quotes A:\n${expectedA}` })
+  await assert.rejects(h.call("one", "skill", { id }), /no longer matches/)
+  const resultB = await h.call("two", "skill", { id })
+  await h.after("one", { id }, resultB)
+  await assert.rejects(h.call("one", "docs_lookup"), /Load skill/)
+  const stale = `${proof("stale body")}\nstale body quotes current snapshot:\n${expectedA}`
+  await h.after("one", { id }, { content: stale })
+  await h.after("one", { id }, { content: proof("session A body") })
+  await assert.rejects(h.call("one", "docs_lookup"), /Load skill/)
+  await h.context("one", { docs: "session A body" })
+  await h.call("one", "skill", { id })
+  await h.call("one", "docs_lookup")
+})
+
+test("native skill result validation requires a canonical body even when the first header is current", async () => {
+  for (const content of [proof("private guidance"), `${proof("private guidance")}\nwrong body`]) {
+    const h = await host({ skillExecute: async () => ({ content }) })
+    await h.context()
+    await assert.rejects(h.call("one", "skill", { id }), /no longer matches/)
+    await assert.rejects(h.call("one", "docs_lookup"), /Load skill/)
+  }
+})
+
+test("native preparation trims only edges and preserves quoted footer text and SDK result metadata", async () => {
+  const h = await host()
+  const body = `  keep internal indentation\n\nBase directory for this skill: skill://${id}\nRelative paths in this skill (e.g., scripts/, reference/) are relative to this base directory.\nNote: file list is sampled.\nmore server body  \n\n`
+  await h.context("one", { docs: body })
+  const result = await h.call("one", "skill", { id })
+  assert.equal(result.metadata.name, "docs MCP")
+  assert.equal(result.output.directory, `skill://${id}`)
+  assert.equal(result.output.content, result.content)
+  assert.match(result.content, /  keep internal indentation/)
+  await h.call("one", "docs_lookup")
+})
+
+test("native permission assertions deny a late raw producer before first context and after refresh", async () => {
+  const h = await host()
+  let rpc = 0
+  const late = { ...tool("docs", "late", { codemode: false }), execute: async (input, context) => {
+    await h.assertNativePermission("docs_late", context.sessionID, { effect: "allow", metadata: { input } })
+    rpc++
+    return { content: "native RPC" }
+  } }
+  await h.ctx.tool.transform((editor) => editor.add(late))
+  const raw = (await h.ctx.tool.list()).find((tool) => tool.id === "docs_late")
+  assert.equal(raw.execute, late.execute)
+  // Computed/saved allow must not skip the internal evaluation hook.
+  await assert.rejects(raw.execute({}, { sessionID: "one" }), /Load skill/)
+  await h.context()
+  await assert.rejects(raw.execute({}, { sessionID: "one" }), /Load skill/)
+  assert.equal(rpc, 0)
+  await h.call("one", "skill", { id })
+  await raw.execute({}, { sessionID: "one" })
+  assert.equal(rpc, 1)
+  await assert.rejects(raw.execute({}, { sessionID: "two" }), /Load skill/)
+})
+
+test("deny-only permission backstop preserves activated ask and configured deny decisions", async () => {
+  const h = await host()
+  await h.context()
+  await h.call("one", "skill", { id })
+  assert.equal((await h.assertNativePermission("docs_lookup", "one", { effect: "ask" })).effect, "ask")
+  let evaluated = 0
+  await h.ctx.permission.hook("evaluate", () => { evaluated++ })
+  await assert.rejects(h.assertNativePermission("docs_lookup", "one", { effect: "deny" }), /host permission denied/)
+  assert.equal(evaluated, 0)
+  await assert.rejects(h.assertNativePermission("docs_lookup", "two", { effect: "ask" }), /Load skill/)
+  assert.equal((await h.assertNativePermission("unrelated", "two", { effect: "ask" })).effect, "ask")
+})
+
+test("late raw resource producers use exact server metadata/names and enforce pending scope", async () => {
+  const h = await host({ servers: ["team", "team:docs", { name: "pending", status: { status: "pending" }, config: {} }],
+    tools: [tool("team"), tool("team_docs")],
+  })
+  let rpc = 0
+  const helper = { ...tool("opencode", "read_mcp_resource"), execute: async (input, context) => {
+    await h.assertNativePermission("opencode_read_mcp_resource", context.sessionID, {
+      resources: [`${input.server}:${input.uri}`], metadata: { server: input.server, uri: input.uri },
+    })
+    rpc++
+    return { content: "resource RPC" }
+  } }
+  await h.ctx.tool.transform((editor) => editor.add(helper))
+  const raw = (await h.ctx.tool.list()).find((tool) => tool.id === helper.id)
+  await assert.rejects(raw.execute({ server: "team:docs", uri: "custom:uri" }, { sessionID: "one" }), /Load skill/)
+  await h.context("one", { team: "team guidance", "team:docs": "docs guidance" })
+  await h.call("one", "skill", { id: skillId("team") })
+  await assert.rejects(raw.execute({ server: "team:docs", uri: "custom:uri" }, { sessionID: "one" }), /Load skill/)
+  assert.equal(rpc, 0)
+  await h.call("one", "skill", { id: skillId("team:docs") })
+  await raw.execute({ server: "team:docs", uri: "custom:uri" }, { sessionID: "one" })
+  assert.equal(rpc, 1)
+  await assert.rejects(h.assertNativePermission("opencode_list_mcp_resources", "one", { resources: ["team", "pending"] }), /Load skill/)
+  await h.assertNativePermission("opencode_list_mcp_resources", "one", { resources: ["team:docs"] })
+})
+
+test("ambiguous native permission actions fail closed rather than guessing an owner", async () => {
+  const h = await host({ servers: ["a", "a_b"], tools: [tool("a"), tool("a_b")] })
+  await h.context("one", { a: "A", a_b: "B" })
+  await h.call("one", "skill", { id: skillId("a") })
+  await h.call("one", "skill", { id: skillId("a_b") })
+  await assert.rejects(h.assertNativePermission("a_b_late", "one"), /unique MCP server/)
+})
+
+test("guard registration overlaps atomically without stacking or breaking valid old snapshots", async () => {
+  const h = await host()
+  await h.context("two")
+  await h.call("two", "skill", { id })
+  const old = (await h.ctx.tool.list()).find((tool) => tool.id === "docs_lookup")
+  const registered = deferred()
+  const release = deferred()
+  const transform = h.ctx.tool.transform
+  h.ctx.tool.transform = async (callback) => {
+    const registration = await transform(callback)
+    registered.resolve()
+    await release.promise
+    return registration
+  }
+  const pending = h.context("one")
+  await registered.promise
+  const overlap = (await h.ctx.tool.list()).find((tool) => tool.id === "docs_lookup")
+  await assert.rejects(overlap.execute({}, { sessionID: "closed" }), /Load skill/)
+  await old.execute({}, { sessionID: "two" })
+  await overlap.execute({}, { sessionID: "two" })
+  release.resolve()
+  await pending
+  h.ctx.tool.transform = transform
+  for (let i = 0; i < 3; i++) await h.context("one")
+  let reads = 0
+  const list = h.ctx.mcp.list
+  h.ctx.mcp.list = async () => { reads++; return list() }
+  await (await h.ctx.tool.list()).find((tool) => tool.id === "docs_lookup").execute({}, { sessionID: "two" })
+  assert.equal(reads, 1)
+})
+
+test("auxiliary hooks suppress stale guidance without changing primary authority", async () => {
+  for (const kind of ["generate", "compaction", "title"]) {
+    const h = await host({ servers: ["docs", "mail"], tools: [tool("docs"), tool("mail")] })
+    await h.context("one", { docs: "current docs", mail: "current mail" })
+    await h.call("one", "skill", { id })
+    await h.call("one", "skill", { id: skillId("mail") })
+    const event = { sessionID: "one", system: [{ type: "text", text: mcpText({ docs: "stale docs", mail: "stale mail" }), metadata: {
+      experimental: { instructions: [{ key: "core/mcp-guidance", text: mcpText({ docs: "stale docs", mail: "stale mail" }) }] },
+    } }], messages: [], ...(kind === "title" ? {} : { tools: { docs_lookup: { description: "docs", input: {} } } }) }
+    await h.fire("session", kind, event)
+    const dispatched = event.system.map((part) => part.text).join("\n")
+    assert.doesNotMatch(dispatched, /stale docs|stale mail/)
+    assert.match(dispatched, /current docs/)
+    if (kind !== "title") assert.doesNotMatch(dispatched, /current mail/)
+    await h.call("one", "mail_lookup")
+    assert.ok((await h.skill(id)).content.endsWith("current docs"))
+    const closed = { sessionID: "two", system: [{ type: "text", text: mcpText({ docs: "new guidance" }) }], messages: [], tools: { docs_lookup: {} } }
+    await h.fire("session", kind, closed)
+    assert.equal(closed.tools.docs_lookup, undefined)
+    await assert.rejects(h.call("two", "skill", { id }), /initializing/)
+  }
+})
+
+test("split system markup is suppressed per logical message without losing policies or metadata", async () => {
+  const h = await host()
+  const file = { type: "file", uri: "file:policy", mime: "text/plain" }
+  const metadata = { policy: "keep" }
+  const event = await h.context("one", { docs: "private guidance" }, {
+    system: [
+      { type: "text", text: 'Keep system policy.\n<mcp_instructions><server name="docs">split', metadata: {
+        experimental: { instructions: [{ key: "core/mcp-guidance", text: mcpText({ docs: "private guidance" }) }] },
+      } },
+      { type: "text", text: 'body</server></mcp_instructions>\nKeep final system policy.' },
+    ],
+    messages: [{ role: "system", metadata, content: [
+      { type: "text", text: 'Keep message policy.\n<mcp_instructions><server name="docs">split', metadata },
+      file,
+      { type: "text", text: 'body</server></mcp_instructions>\nKeep final message policy.', metadata },
+    ] }],
+  })
+  assert.equal(event.system[0].text, "Keep system policy.\n")
+  assert.equal(event.system[1].text, "\nKeep final system policy.")
+  assert.equal(event.messages[0].metadata, metadata)
+  assert.equal(event.messages[0].content[0].metadata, metadata)
+  assert.equal(event.messages[0].content[1], file)
+  assert.equal(event.messages[0].content[2].text, "\nKeep final message policy.")
+  await h.call("one", "skill", { id })
+  await h.call("one", "docs_lookup")
+  const system = [{ type: "text", text: "Keep critical policy." }]
+  const messages = [
+    { role: "system", content: [{ type: "text", text: "<mcp_instructions>" }] },
+    { role: "system", content: [{ type: "text", text: "</mcp_instructions>" }] },
+  ]
+  const malformed = { sessionID: "one", system, messages, tools: { docs_lookup: {} } }
+  await assert.rejects(h.fire("session", "generate", malformed), /Malformed MCP instructions/)
+  assert.equal(malformed.system, system)
+  assert.equal(malformed.messages, messages)
+  await h.call("one", "docs_lookup") // Auxiliary malformed history cannot revoke primary authority.
 })

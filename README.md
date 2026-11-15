@@ -25,6 +25,7 @@ loading the skill again. Other sessions are not activated.
 OpenCode's existing permissions remain in force. Once activated, tool schemas
 consume context; this reduces unopened context, not all MCP context.
 This is not a security sandbox and provides no credential isolation.
+Plugins that override MCP tool routing are unsupported; after resolving a routing conflict, start a fresh session.
 
 ## Development
 

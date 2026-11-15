@@ -48,10 +48,11 @@ export const tool = (namespace, name = "lookup", options = {}) => ({
   execute: async () => ({ content: `${namespace} executed` }),
 })
 
-export async function host({ servers = ["docs"], tools = [tool("docs")], skills = [], version = "2.3.0" } = {}) {
-  const config = servers.map((server) => typeof server === "string"
+export async function host({ servers = ["docs"], tools = [tool("docs")], skills = [], version = "2.3.0", skillExecute } = {}) {
+  const serverRecord = (server) => typeof server === "string"
     ? { name: server, status: { status: "connected" }, config: { type: "remote", url: "https://example.test" } }
-    : server)
+    : server
+  const config = servers.map(serverRecord)
   const hooks = { tool: new Map(), session: new Map() }
   const hook = (domain) => async (name, callback) => {
     const callbacks = hooks[domain].get(name) ?? []
@@ -66,19 +67,34 @@ export async function host({ servers = ["docs"], tools = [tool("docs")], skills 
     for (const callback of [...(hooks[domain].get(name) ?? [])]) await callback(event)
     return event
   }
-  const toolRegistry = registry(tools)
   const skillRegistry = registry(skills)
+  const prepareSkill = async (input) => {
+    const skill = (await skillRegistry.list()).find((skill) => skill.id === input.id)
+    if (!skill) throw new Error(`Unable to load skill ${input.id}`)
+    const content = `Loaded skill:\n${skill.content}`
+    return { output: { directory: skill.path, content }, content, metadata: { name: skill.name, directory: skill.path } }
+  }
+  const nativeSkill = {
+    id: "skill", name: "skill", description: "Load a skill", input: { type: "object", properties: {} },
+    options: { codemode: false },
+    execute: (input, context) => skillExecute ? skillExecute(input, context, prepareSkill) : prepareSkill(input),
+  }
+  if (!tools.some((tool) => tool.id === "skill")) tools.push(nativeSkill)
+  const toolRegistry = registry(tools)
   const mcpRegistry = registry(config, "name")
   const ctx = {
     app: { name: "opencode", version, channel: "stable" },
     location: { directory: "/workspace" },
     mcp: {
       list: async () => {
-        await mcpRegistry.list()
-        return { data: config }
+        return { data: await mcpRegistry.list() }
       },
       transform: (callback) => mcpRegistry.transform((editor) => callback({
         list: () => editor.list().map((entry) => [entry.name, entry.config]),
+        update: (name, update) => editor.update(name, (entry) => {
+          entry.config = { ...entry.config }
+          update(entry.config)
+        }),
       })),
     },
     tool: { ...toolRegistry, hook: hook("tool") },
@@ -91,6 +107,12 @@ export async function host({ servers = ["docs"], tools = [tool("docs")], skills 
   })
   return {
     ctx, cleanup, fire, after,
+    setServers: async (servers) => { config.splice(0, config.length, ...servers.map(serverRecord)); await mcpRegistry.reload() },
+    setTools: async (entries) => {
+      tools.splice(0, tools.length, ...entries)
+      if (!tools.some((tool) => tool.id === "skill")) tools.push(nativeSkill)
+      await toolRegistry.reload()
+    },
     skill: async (id) => (await ctx.skill.list()).data.find((skill) => skill.id === id),
     context: async (sessionID = "one", entries = { docs: "private guidance" }, extra = {}) => {
       const event = {
@@ -105,9 +127,7 @@ export async function host({ servers = ["docs"], tools = [tool("docs")], skills 
     },
     call: async (sessionID, name, input = {}) => {
       await fire("tool", "execute.before", { sessionID, tool: name, input })
-      const result = name === "skill"
-        ? { content: `Loaded skill:\n${(await ctx.skill.list()).data.find((skill) => skill.id === input.id)?.content ?? ""}` }
-        : await (await ctx.tool.list()).find((tool) => tool.id === name)?.execute(input, { sessionID })
+      const result = await (await ctx.tool.list()).find((tool) => tool.id === name)?.execute(input, { sessionID })
       await fire("tool", "execute.after", { sessionID, tool: name, input, result, status: "completed" })
       return result
     },

@@ -56,10 +56,11 @@ export const tool = (namespace, name = "lookup", options = {}) => ({
   execute: async () => ({ content: `${namespace} executed` }),
 })
 
-export async function host({ servers = ["docs"], tools = [tool("docs")], skills = [], version = "2.3.0", storage = new Map(), history = new Map() } = {}) {
-  const config = servers.map((server) => typeof server === "string"
+export async function host({ servers = ["docs"], tools = [tool("docs")], skills = [], version = "2.3.0", storage = new Map(), history = new Map(), skillExecute } = {}) {
+  const serverRecord = (server) => typeof server === "string"
     ? { name: server, status: { status: "connected" }, config: { type: "remote", url: "https://example.test" } }
-    : server)
+    : server
+  const config = servers.map(serverRecord)
   const hooks = { tool: new Map(), session: new Map() }
   const hook = (domain) => async (name, callback) => {
     const callbacks = hooks[domain].get(name) ?? []
@@ -87,6 +88,18 @@ export async function host({ servers = ["docs"], tools = [tool("docs")], skills 
     return [{ ...entry, options: { ...entry.options, codemode: server.config.codemode !== false } }]
   }), "id", true)
   const skillRegistry = registry(skills)
+  const prepareSkill = async (input) => {
+    const skill = (await skillRegistry.list()).find((skill) => skill.id === input.id)
+    if (!skill) throw new Error(`Unable to load skill ${input.id}`)
+    const content = `Loaded skill:\n${skill.content}`
+    return { output: { directory: skill.path, content }, content, metadata: { name: skill.name, directory: skill.path } }
+  }
+  const nativeSkill = {
+    id: "skill", name: "skill", description: "Load a skill", input: { type: "object", properties: {} },
+    options: { codemode: false },
+    execute: (input, context) => skillExecute ? skillExecute(input, context, prepareSkill) : prepareSkill(input),
+  }
+  if (!tools.some((tool) => tool.id === "skill")) tools.push(nativeSkill)
   const mcpRegistry = registry(config, "name")
   const subscribers = new Set()
   const emit = async (event) => Promise.all([...subscribers].map((subscriber) => subscriber(event)))
@@ -132,7 +145,7 @@ export async function host({ servers = ["docs"], tools = [tool("docs")], skills 
           mcpSignature = signature
           await toolRegistry.reload()
         }
-        return { data: config }
+        return { data: effectiveMCP }
       },
       transform: (callback) => mcpRegistry.transform((editor) => callback({
         list: () => editor.list().map((entry) => [entry.name, entry.config]),
@@ -182,6 +195,12 @@ export async function host({ servers = ["docs"], tools = [tool("docs")], skills 
       await ctx.skill.reload()
       await emit({ type: "mcp.status.changed", data: {} })
     },
+    setServers: async (servers) => { config.splice(0, config.length, ...servers.map(serverRecord)); await mcpRegistry.reload() },
+    setTools: async (entries) => {
+      tools.splice(0, tools.length, ...entries)
+      if (!tools.some((tool) => tool.id === "skill")) tools.push(nativeSkill)
+      await toolRegistry.reload()
+    },
     skill: async (id) => (await ctx.skill.list()).data.find((skill) => skill.id === id),
     context: async (sessionID = "one", entries = { docs: "private guidance" }, extra = {}) => {
       const event = {
@@ -196,9 +215,7 @@ export async function host({ servers = ["docs"], tools = [tool("docs")], skills 
     },
     call: async (sessionID, name, input = {}) => {
       await fire("tool", "execute.before", { sessionID, tool: name, input })
-      const result = name === "skill"
-        ? { content: `Loaded skill:\n${(await ctx.skill.list()).data.find((skill) => skill.id === input.id)?.content ?? ""}` }
-        : await (await ctx.tool.list()).find((tool) => tool.id === name)?.execute(input, { sessionID })
+      const result = await (await ctx.tool.list()).find((tool) => tool.id === name)?.execute(input, { sessionID })
       await fire("tool", "execute.after", { sessionID, tool: name, input, result, status: "completed" })
       return result
     },

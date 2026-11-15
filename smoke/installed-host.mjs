@@ -4,6 +4,7 @@ import { lstat, readFile } from "node:fs/promises"
 import { userInfo } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
+import { guidance, scriptedProvider } from "./scripted-provider.mjs"
 
 const root = process.cwd()
 const location = { directory: join(root, "workspace") }
@@ -29,12 +30,19 @@ for (const path of managed) {
 }
 const sdk = JSON.parse(await readFile(join(root, "node_modules/@opencode/sdk/package.json"), "utf8"))
 assert.equal(sdk.version, "2.3.0")
+const stub = scriptedProvider(root)
 const blockedFetches = { ollamaMetadata: 0, lmstudioMetadata: 0, vllmMetadata: 0, generation: 0, unexpected: 0 }
 const denyFetch = async (input, init) => {
+  let url
+  let method
+  try {
+    url = new URL(input instanceof Request ? input.url : input)
+    method = String(init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase()
+  } catch { /* Invalid targets fall through to the hard block. */ }
+  if (url?.origin === stub.origin && url.pathname === "/v1/chat/completions" && method === "POST"
+    && !url.username && !url.password && !url.search && !url.hash) return stub.respond(input, init)
   let category = "unexpected"
   try {
-    const url = new URL(input instanceof Request ? input.url : input)
-    const method = String(init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase()
     // Exact default discovery targets from public core 2.3.0 provider plugins.
     // Never classify arbitrary /models URLs, query strings, or POSTs as harmless.
     if (/\/(?:chat\/completions|responses|messages|completions|embeddings|images|audio|api\/(?:chat|generate))(?:\/|$)/.test(url.pathname)) category = "generation"
@@ -49,7 +57,7 @@ const denyFetch = async (input, init) => {
   throw new Error(`Blocked host fetch (${category})`)
 }
 const assertOffline = () => {
-  assert.equal(blockedFetches.generation, 0, "host must not attempt provider generation")
+  assert.equal(blockedFetches.generation, 0, "host must not attempt any real-provider generation")
   assert.equal(blockedFetches.unexpected, 0, "host must not attempt unrecognized network requests")
 }
 // Set before importing the SDK as an additional tripwire; the in-memory client
@@ -83,7 +91,21 @@ const host = await OpenCode.create({
         timeout: { startup: 5000, catalog: 5000, execution: 5000 },
       } } },
       snapshots: false,
-      policies: [{ action: "provider.use", resource: "*", effect: "deny" }],
+      compaction: { auto: false },
+      warming: false,
+      model: "smoke/scripted",
+      providers: { smoke: {
+        package: "@opencode/ai/providers/openai-compatible",
+        settings: { baseURL: `${stub.origin}/v1`, apiKey: false, encoding: "none", transport: "http", timeout: 10_000 },
+        models: { scripted: {
+          capabilities: { tools: true, input: ["text"], output: ["text"], reasoning: { supported: false } },
+          limit: { context: 100_000, output: 1024 },
+        } },
+      } },
+      policies: [
+        { action: "provider.use", resource: "*", effect: "deny" },
+        { action: "provider.use", resource: "smoke", effect: "allow" },
+      ],
     }),
   },
   // Optional watcher/search features are outside this bootstrap smoke's scope.
@@ -128,15 +150,45 @@ try {
   assert.ok(generated, "installed package must register a native skill in the real host")
   assert.match(generated.content, /NOT an empty capability/)
   phase = "skill-load"
-  const session = await host.sessions.create({ location })
+  const session = await host.sessions.create({ location, title: "Native skill route smoke" })
   // This route loads native skill content but deliberately does not resume a model.
   await host.experimental.session.skill({ sessionID: session.id, id: generated.id, resume: false })
   const messages = await host.message.list({ sessionID: session.id, type: "skill" })
   assert.ok(messages.data.some((message) => message.type === "skill" && message.skill === generated.id && message.text === generated.content), "native load route must persist the exact skill content")
+  phase = "scripted-prompt"
+  stub.skillID = generated.id
+  // Fresh session: no attachment, API skill load, direct context hook or manual activation.
+  const turn = await host.sessions.create({
+    location, title: "Deterministic native MCP activation regression",
+    model: { providerID: "smoke", id: "scripted" },
+    permissions: [{ action: "*", resource: "*", effect: "allow" }],
+  })
+  await host.sessions.prompt({ sessionID: turn.id, text: "Run the deterministic fixture check." }, { signal: AbortSignal.timeout(5000) })
+  const turnDeadline = performance.now() + 30_000
+  const turnOptions = { signal: AbortSignal.timeout(30_000) }
+  let transcript
+  let completed = false
+  do {
+    assert.equal(stub.failure, undefined, "scripted provider payload assertion failed")
+    transcript = (await host.message.list({ sessionID: turn.id, order: "asc" }, turnOptions)).data
+    const assistants = transcript.filter((message) => message.type === "assistant")
+    assert.ok(assistants.every((message) => !message.error), "ordinary SDK execution must not fail")
+    completed = assistants.some((message) => message.finish === "stop" && message.content.some((part) => part.type === "text" && part.text === "OK"))
+    if (completed) break
+    await delay(50)
+  } while (performance.now() < turnDeadline)
+  assert.equal(stub.failure, undefined, "scripted provider payload assertion failed")
+  assert.ok(completed, "ordinary SDK turn must complete within 30 seconds")
+  assert.equal(stub.requests, 3, "expected skill load, fixture ping, then OK")
+  const executed = transcript.filter((message) => message.type === "assistant").flatMap((message) => message.content.filter((part) => part.type === "tool"))
+  assert.deepEqual(executed.map((part) => [part.name, part.state.status]), [["skill", "completed"], ["docs_ping", "completed"]])
+  assert.equal(executed[0].state.input.id, generated.id)
+  assert.ok(JSON.stringify(executed[0].state.content).includes(guidance), "native skill result must contain fixture guidance")
+  assert.equal(await readFile(join(root, "fixture.calls"), "utf8"), "1")
   assertOffline()
 } catch (error) {
   console.error("Embedded startup diagnostics:", JSON.stringify({
-    phase, sdk: sdk.version, config: configSummary, blockedFetches,
+    phase, sdk: sdk.version, config: configSummary, blockedFetches, scriptedRequests: stub.requests,
     fixtureProcessStarted: await lstat(join(root, "fixture.pid")).then(() => true, () => false),
     fixtureStatus: servers?.data.find((server) => server.name === "docs")?.status.status ?? "not-listed",
     pluginState: plugins?.data.find((plugin) => plugin.id === "opencode-dynamic-mcp")?.state.status ?? "not-listed",
@@ -156,4 +208,4 @@ try {
 assert.equal(await readFile(join(root, "fixture.stopped"), "utf8"), "stopped")
 // Recheck after teardown: SDK background failures must not hide a forbidden call.
 assertOffline()
-console.log("Embedded host: installed plugin, connected local MCP, registered and loaded native skill (no generation); all host fetches blocked:", JSON.stringify(blockedFetches))
+console.log("Embedded host: installed plugin, native skill route and deterministic 3-step provider-payload/MCP execution passed; no real-provider traffic:", JSON.stringify(blockedFetches))

@@ -1,6 +1,6 @@
 // Run explicitly with npm run test:host on clean Node 24 (node:sqlite required).
-// Registry access is needed for installation; host fetches always throw before IO.
-// No generation: this does not verify provider payloads or model-driven lifecycle.
+// Registry access is needed for installation; only the fake provider is served in memory.
+// All other host fetches throw before IO. Scripted responses are not real-model evidence.
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
 import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises"
@@ -69,7 +69,7 @@ test("installed npm tarball works in the public 2.3.0 embedded host, without cre
     for (const [name, version] of Object.entries(installed.dependencies)) {
       assert.equal(JSON.parse(await readFile(join(consumer, "node_modules", name, "package.json"), "utf8")).version, version)
     }
-    await Promise.all(["installed-host.mjs", "mcp-fixture.mjs"].map((file) => copyFile(new URL(file, import.meta.url), join(consumer, file))))
+    await Promise.all(["installed-host.mjs", "mcp-fixture.mjs", "scripted-provider.mjs"].map((file) => copyFile(new URL(file, import.meta.url), join(consumer, file))))
     console.log(await run(process.execPath, ["installed-host.mjs"], {
       cwd: consumer, env, onSpawn: (pid) => { workerPID = pid },
     }))

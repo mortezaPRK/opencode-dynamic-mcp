@@ -2,19 +2,25 @@ import assert from "node:assert/strict"
 import { test } from "node:test"
 import { Activation, describe, revision, serverNamespace, skillId } from "../src/core.ts"
 
-test("skill IDs preserve safe slugs and hash normalized original names", () => {
-  assert.equal(skillId("github"), "mcp-github")
-  assert.equal(skillId("my-server-2"), "mcp-my-server-2")
+test("skill IDs preserve readable slugs and hash every original name", () => {
   for (const [name, slug] of [
+    ["github", "github"], ["my-server-2", "my-server-2"],
     ["GitHub", "github"], ["my.server", "my-server"], ["my_server", "my-server"],
     [" café ", "cafe"], ["東京", "server"], ["!!!", "server"],
   ]) {
     assert.equal(skillId(name), `mcp-${slug}-${revision(name).slice(0, 8)}`)
     assert.match(skillId(name), /^mcp-[a-z0-9]+(?:-[a-z0-9]+)*$/)
-    assert.equal(skillId(name), skillId(name))
   }
   const variants = ["cafe", "café", "cafe\u0301", "Cafe", " cafe "]
   assert.equal(new Set(variants.map(skillId)).size, variants.length)
+})
+
+test("safe names derived from hashed IDs do not structurally collide", () => {
+  assert.equal(skillId("GitHub"), "mcp-github-f911e414")
+  const derivedName = skillId("GitHub").slice("mcp-".length)
+  assert.equal(derivedName, "github-f911e414")
+  assert.equal(skillId(derivedName), `mcp-${derivedName}-${revision(derivedName).slice(0, 8)}`)
+  assert.notEqual(skillId(derivedName), skillId("GitHub"))
 })
 
 test("server namespaces mirror character-by-character V2 normalization", () => {
@@ -68,7 +74,8 @@ test("description deduplication and ordering do not depend on catalog order", ()
 })
 
 test("all descriptions stay single-line and at most 320 characters", () => {
-  for (const name of ["files", "x".repeat(1000), '"\\'.repeat(1000), "😀".repeat(1000)]) {
+  for (const name of ["files", "x".repeat(1000), '"\\'.repeat(1000), "😀".repeat(1000),
+    ...[0, 1, 7, 8, 14, 31].map((code) => String.fromCharCode(code).repeat(64))]) {
     for (const tools of [[], [{ name: "x".repeat(1000) }],
       [{ name: "read", description: "😀".repeat(1000) }],
       Array.from({ length: 100 }, (_, i) => ({ name: `tool_${i}`, description: "long ".repeat(100) }))]) {
@@ -79,6 +86,13 @@ test("all descriptions stay single-line and at most 320 characters", () => {
       assert.equal(output, describe(name, [...tools].reverse()))
     }
   }
+})
+
+test("empty-catalog descriptions are clipped after JSON escaping server names", () => {
+  const output = describe("\u0000".repeat(64), [])
+  assert.equal(output.length, 320)
+  assert.ok(output.endsWith("..."))
+  assert.ok(output.startsWith('MCP server "\\u0000'))
 })
 
 test("missing storage starts empty and versioned snapshots round-trip", () => {
@@ -138,6 +152,7 @@ test("prototype-looking names are ordinary grants and safe serialized own proper
 test("activation copies input and produces independent, deterministically ordered snapshots", () => {
   const state = { version: 1, active: { z: "r1", a: "r2" } }
   const activation = new Activation(state)
+  assert.equal("active" in activation, false)
   state.active.z = "changed"
   assert.equal(activation.allows("z", "r1"), true)
   const first = activation.serialize()
@@ -147,10 +162,12 @@ test("activation copies input and produces independent, deterministically ordere
   assert.deepEqual(Object.keys(first.active), ["a", "z"])
   first.active.z = "changed"
   first.active.extra = "r3"
+  delete first.active.a
   assert.equal(activation.allows("z", "r1"), true)
+  assert.equal(activation.allows("a", "r2"), true)
   assert.equal(activation.allows("extra", "r3"), false)
   assert.equal(second.active.z, "r1")
   activation.open("a", "r4")
   assert.equal(second.active.a, "r2")
-  assert.equal(new Activation({ version: 1, active: Object.create(null) }).active.size, 0)
+  assert.deepEqual(new Activation({ version: 1, active: Object.create(null) }).serialize(), { version: 1, active: {} })
 })

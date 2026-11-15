@@ -33,7 +33,10 @@ export function revision(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex")
 }
 
-/** Safe slugs stay short; normalized names get a hash of the original name. */
+/**
+ * Readable slug plus a hash of every original name, including already-safe slugs.
+ * Callers must still check final IDs for collisions in the truncated hash.
+ */
 export function skillId(name: string): string {
   requireText(name, "server name")
   const slug = name
@@ -42,7 +45,6 @@ export function skillId(name: string): string {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
-  if (slug === name) return `mcp-${slug}`
   return `mcp-${slug || "server"}-${revision(name).slice(0, HASH_PREFIX_LENGTH)}`
 }
 
@@ -78,7 +80,7 @@ export function describe(name: string, tools: readonly ToolInfo[]): string {
   }
 
   const entries = [...discovered].sort(([left], [right]) => compare(left, right))
-  if (!entries.length) return `MCP server ${JSON.stringify(server)} exposes no tools.`
+  if (!entries.length) return clip(`MCP server ${JSON.stringify(server)} exposes no tools.`, DESCRIPTION_LIMIT)
   const noun = entries.length === 1 ? "tool" : "tools"
   const base = `MCP server ${JSON.stringify(server)} exposes ${entries.length} ${noun}: ${entries.map(([tool]) => tool).join(", ")}.`
   const capabilities = entries
@@ -115,11 +117,6 @@ export class Activation {
       if (typeof rev !== "string") throw new TypeError("revision must be a string")
       this.open(name, rev)
     }
-  }
-
-  /** Read-only view for inspecting grants; use open() to change them. */
-  get active(): ReadonlyMap<string, string> {
-    return this.#active
   }
 
   open(name: string, rev: string): void {

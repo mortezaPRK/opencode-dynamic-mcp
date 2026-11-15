@@ -1,0 +1,81 @@
+import type { SessionRequest } from "@opencode/plugin/promise/session"
+import { parseInstructions, reconstructInstructions } from "./instructions.ts"
+
+export function field(value: unknown, key: string): unknown {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)[key] : undefined
+}
+
+export function text(value: unknown): string {
+  if (typeof value === "string") return value
+  if (!Array.isArray(value)) return ""
+  return value.filter((part) => field(part, "type") === "text")
+    .map((part) => field(part, "text")).filter((part) => typeof part === "string").join("\n")
+}
+
+/** Remove our prior system-only reinjections before adding current guidance. */
+function stripLoaded(value: string): string {
+  let start: number | undefined
+  let through = 0
+  let result = ""
+  for (const tag of value.matchAll(/<\/?loaded_mcp_skill(?=[\s/>]|$)/g)) {
+    const end = value.indexOf(">", tag.index) + 1
+    const raw = value.slice(tag.index, end)
+    if (/^<loaded_mcp_skill name="mcp-[a-z0-9-]+-[a-f0-9]{8}">$/.test(raw) && start === undefined) {
+      result += value.slice(through, tag.index)
+      start = tag.index
+    } else if (raw === "</loaded_mcp_skill>" && start !== undefined) {
+      through = end
+      start = undefined
+    } else throw new Error("Malformed MCP instructions; refusing to dispatch this request.")
+  }
+  if (start !== undefined) throw new Error("Malformed MCP instructions; refusing to dispatch this request.")
+  return result + value.slice(through)
+}
+
+/** Recognition is broader than authorization. Validate all policy edits atomically. */
+export function prepareInstructions(event: SessionRequest, names: ReadonlySet<string>) {
+  const recognized = new Set(names)
+  const inventories = event.system.map((part) => field(field(part.metadata, "experimental"), "instructions"))
+    .filter((inventory) => inventory !== undefined)
+  const updates = event.messages.filter((message) => message.role === "system"
+    && message.metadata?.notice === "instructions").map((message) => text(message.content))
+  const parse = (value: string) => {
+    const parsed = parseInstructions(value, recognized)
+    if (parsed.status === "malformed") throw new Error("Malformed MCP instructions; refusing to dispatch this request.")
+    return parsed
+  }
+  const discover = (source: string, notice: boolean) => {
+    const parsed = parse(source)
+    const candidates = new Set(recognized)
+    for (const block of parsed.blocks) {
+      const entries = block.kind === "wrapper" ? block.entries
+        : parse(`<mcp_instructions>${source.slice(block.start, block.end)}</mcp_instructions>`).entries
+      for (const entry of entries) {
+        candidates.add(entry.name)
+        if (block.kind === "wrapper") recognized.add(entry.name)
+      }
+    }
+    if (!notice) return
+    for (const block of parsed.blocks) {
+      const evidence = reconstructInstructions([], [source.slice(0, block.end)], candidates)
+      if (evidence.status === "known") for (const name of evidence.servers.keys()) recognized.add(name)
+    }
+  }
+  for (const inventory of inventories) {
+    if (!Array.isArray(inventory)) continue
+    for (const entry of inventory) {
+      if (field(entry, "key") !== "core/mcp-guidance") continue
+      const source = field(entry, "text")
+      if (typeof source === "string") discover(source, false)
+    }
+  }
+  for (const update of updates) discover(update, true)
+  const snapshot = reconstructInstructions(inventories.length === 1 ? inventories[0] : undefined, updates, recognized)
+  const system = event.system.map((part) => ({ ...part, text: stripLoaded(parse(part.text).stripped) }))
+  const messages = event.messages.map((message) => message.role !== "system" ? message : {
+    ...message,
+    content: message.content.map((part) => part.type !== "text" ? part : { ...part, text: stripLoaded(parse(part.text).stripped) }),
+  })
+  return { snapshot, recognized, system, messages }
+}

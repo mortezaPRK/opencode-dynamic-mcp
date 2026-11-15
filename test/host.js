@@ -48,7 +48,7 @@ export const tool = (namespace, name = "lookup", options = {}) => ({
   execute: async () => ({ content: `${namespace} executed` }),
 })
 
-export async function host({ servers = ["docs"], tools = [tool("docs")], skills = [], version = "2.3.0" } = {}) {
+export async function host({ servers = ["docs"], tools = [tool("docs")], skills = [], version = "2.3.0", storage = new Map(), history = new Map() } = {}) {
   const config = servers.map((server) => typeof server === "string"
     ? { name: server, status: { status: "connected" }, config: { type: "remote", url: "https://example.test" } }
     : server)
@@ -69,9 +69,41 @@ export async function host({ servers = ["docs"], tools = [tool("docs")], skills 
   const toolRegistry = registry(tools)
   const skillRegistry = registry(skills)
   const mcpRegistry = registry(config, "name")
+  const subscribers = new Set()
+  const emit = async (event) => Promise.all([...subscribers].map((subscriber) => subscriber(event)))
   const ctx = {
     app: { name: "opencode", version, channel: "stable" },
     location: { directory: "/workspace" },
+    storage: {
+      get: async (key) => structuredClone(storage.get(key)),
+      set: async (key, value) => { storage.set(key, structuredClone(value)) },
+      remove: async (key) => { storage.delete(key) },
+    },
+    event: {
+      subscribe({ types, signal }) {
+        const queue = []
+        let wake
+        let done = false
+        const subscriber = (event) => !types.includes(event.type) ? Promise.resolve() : new Promise((resolve) => {
+          queue.push({ event, resolve }); wake?.(); wake = undefined
+        })
+        subscribers.add(subscriber)
+        signal.addEventListener("abort", () => { done = true; wake?.() }, { once: true })
+        return (async function* () {
+          try {
+            while (!done) {
+              if (!queue.length) await new Promise((resolve) => { wake = resolve })
+              if (done) break
+              const { event, resolve } = queue.shift()
+              try { yield event } finally { resolve() }
+            }
+          } finally {
+            subscribers.delete(subscriber)
+            for (const { resolve } of queue) resolve()
+          }
+        })()
+      },
+    },
     mcp: {
       list: async () => {
         await mcpRegistry.list()
@@ -80,17 +112,24 @@ export async function host({ servers = ["docs"], tools = [tool("docs")], skills 
       transform: (callback) => mcpRegistry.transform((editor) => callback({
         list: () => editor.list().map((entry) => [entry.name, entry.config]),
       })),
+      reload: mcpRegistry.reload,
     },
     tool: { ...toolRegistry, hook: hook("tool") },
     skill: { ...skillRegistry, list: async () => ({ data: await skillRegistry.list() }) },
-    session: { hook: hook("session") },
+    session: { hook: hook("session"), context: async ({ sessionID }) => structuredClone(history.get(sessionID) ?? []) },
   }
   const cleanup = await plugin.setup(ctx)
   const after = (sessionID, input, result, status = "completed") => fire("tool", "execute.after", {
     sessionID, tool: "skill", input, status, result,
   })
   return {
-    ctx, cleanup, fire, after,
+    ctx, cleanup, fire, after, emit, storage, history, tools, config, skills, subscribers,
+    refresh: async () => {
+      await ctx.mcp.reload()
+      await ctx.tool.reload()
+      await ctx.skill.reload()
+      await emit({ type: "mcp.status.changed", data: {} })
+    },
     skill: async (id) => (await ctx.skill.list()).data.find((skill) => skill.id === id),
     context: async (sessionID = "one", entries = { docs: "private guidance" }, extra = {}) => {
       const event = {

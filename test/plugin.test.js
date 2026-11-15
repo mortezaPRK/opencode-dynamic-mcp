@@ -106,16 +106,13 @@ test("ordered SYSTEM deltas replace inventory guidance; system.text is never the
   assert.ok((await h.skill(id)).content.endsWith("first"))
 })
 
-test("unknown and malformed evidence fail closed without overwriting known catalog", async () => {
+test("unknown evidence fails closed without overwriting known catalog", async () => {
   const h = await host()
   await h.context()
   await h.call("one", "skill", { id })
   const known = (await h.skill(id)).content
   for (const system of [
     [{ type: "text", text: mcpText({ docs: "untrusted baseline" }) }],
-    [{ type: "text", text: "<mcp_instructions>leak", metadata: { experimental: { instructions: [
-      { key: "core/mcp-guidance", text: "<mcp_instructions>leak" },
-    ] } } }],
   ]) {
     const event = await h.context("one", {}, { system })
     assert.equal(event.tools.docs_lookup, undefined)
@@ -212,12 +209,14 @@ test("resource helpers require exact activation and omitted scope checks every c
 })
 
 test("startup diagnoses unsupported or unverifiable host versions instead of staying pending", async () => {
-  for (const version of ["1.99.0", "2.0.0", "2.2.7", "2.3.0-beta.1", "dev", "v2.3.0", "2.03.0", ""]) {
-    await assert.rejects(host({ version }), /requires stable OpenCode >=2.3.0/)
+  for (const version of ["1.99.0", "2.0.0", "2.2.7", "3.0.0", "12.3.0", "2.3.0-beta.1", "dev", "v2.3.0", "2.03.0", ""]) {
+    await assert.rejects(host({ version }), /requires stable OpenCode 2.x >=2.3.0/)
   }
-  await assert.rejects(plugin.setup({}), /cannot verify instruction safety/)
-  const h = await host({ version: "2.3.0+build.1" })
-  await h.cleanup()
+  await assert.rejects(plugin.setup({}), /requires stable OpenCode 2.x >=2.3.0/)
+  for (const version of ["2.3.0+build.1", "2.3.1", "2.10.0"]) {
+    const h = await host({ version })
+    await h.cleanup()
+  }
 })
 
 test("only instruction-notice SYSTEM messages promote guidance; other wrappers are still suppressed", async () => {

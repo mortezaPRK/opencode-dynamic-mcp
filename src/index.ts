@@ -4,7 +4,7 @@ import { revision, serverNamespace, skillId } from "./core.ts"
 import { marker, persistence, restoreHistory, type Guidance, type SessionState } from "./lifecycle.ts"
 import type { SessionRequest, SessionContext } from "@opencode/plugin/promise/session"
 import { field, prepareInstructions, text } from "./requests.ts"
-import { generatedSkill, nativeRouting, type ManagedServer } from "./catalog.ts"
+import { catalogSignature, generatedSkill, nativeRouting, type ManagedServer } from "./catalog.ts"
 
 /** Initial adapter for the public OpenCode 2.3.0 contract. */
 export default Plugin.define({
@@ -25,19 +25,13 @@ export default Plugin.define({
     let eventsHealthy = true
     const deleted = new Set<string>()
     try {
-    const enabled = new Set<string>()
     const configured = new Set<string>()
     registrations.push(await ctx.mcp.transform((editor) => {
-      enabled.clear()
-      configured.clear()
-      const namespaces = new Set<string>()
-      for (const [name, config] of editor.list()) {
+      for (const [name] of editor.list()) {
         configured.add(name)
-        if (config.disabled) continue
-        const namespace = serverNamespace(name)
-        if (namespaces.has(namespace)) throw new Error(`MCP namespace collision: ${namespace}`)
-        namespaces.add(namespace)
-        enabled.add(name)
+        // The MCP producer propagates this option BEFORE Tool.snapshot().
+        // Include pending/disabled servers, so a later connection is native too.
+        editor.update(name, (server) => { server.codemode = false })
       }
     }))
     const servers = new Map<string, ManagedServer>()
@@ -45,6 +39,12 @@ export default Plugin.define({
     const loads = new Map<string, Promise<SessionState>>()
     const contexts = new Map<string, Promise<void>>()
     const skillNames = new Map<string, string>()
+    const invalidate = (name: string) => {
+      for (const session of sessions.values()) {
+        session.eligible.delete(name)
+        session.guidance.delete(name)
+      }
+    }
     const state = (id: string): Promise<SessionState> => {
       let load = loads.get(id)
       if (!load) {
@@ -82,20 +82,16 @@ export default Plugin.define({
         if (disposed) return
         const previousCatalog = JSON.stringify([...servers].map(([name, server]) => [name, server.tools]))
         const inventory = (await ctx.mcp.list()).data
-        // Later config transforms may introduce names our earlier transform did
-        // not see. Final status is the public authority for those names.
-        for (const server of inventory) if (!configured.has(server.name)) {
-          configured.add(server.name)
-          if (server.status.status !== "disabled") enabled.add(server.name)
-        }
+        // Runtime connect() can override persisted disabled:true. Configuration
+        // is recognition evidence only; final connected status owns gating.
+        for (const server of inventory) configured.add(server.name)
+        const connected = inventory.filter((server) => server.status.status === "connected")
         const namespaces = new Set<string>()
-        for (const { name } of inventory) if (enabled.has(name)) {
+        for (const { name } of connected) {
           const namespace = serverNamespace(name)
           if (namespaces.has(namespace)) throw new Error(`MCP namespace collision: ${namespace}`)
           namespaces.add(namespace)
         }
-        const connected = inventory.filter((server) =>
-          enabled.has(server.name) && server.status.status === "connected")
         const current = new Set(connected.map((server) => server.name))
         const ids = new Set<string>()
         for (const name of current) {
@@ -104,9 +100,13 @@ export default Plugin.define({
           ids.add(id)
         }
         let changed = false
-        for (const name of servers.keys()) if (!current.has(name)) { servers.delete(name); changed = true }
+        for (const name of servers.keys()) if (!current.has(name)) {
+          invalidate(name)
+          servers.delete(name)
+          changed = true
+        }
         for (const name of current) if (!servers.has(name)) {
-          servers.set(name, { id: skillId(name), namespace: serverNamespace(name), tools: [], guidance: await durable.guidance(name) })
+          servers.set(name, { id: skillId(name), namespace: serverNamespace(name), tools: [], guidance: await durable.guidance(name), signature: "", generation: 0 })
           changed = true
         }
         skillNames.clear()
@@ -115,15 +115,18 @@ export default Plugin.define({
           await ctx.tool.reload()
           await ctx.skill.reload()
         }
-        // A late MCP transform can overwrite native options after our transform.
-        // Re-register at the end only when the final inventory actually needs it.
         const tools = await ctx.tool.list()
-        const managedNamespaces = new Set([...servers.values()].map((server) => server.namespace))
-        if (tools.some((tool) => managedNamespaces.has(tool.options?.namespace ?? "")
-          && (tool.options?.codemode !== false || !guards.has(tool.execute)))) {
-          await nativeRegistration.dispose()
-          nativeRegistration = await ctx.tool.transform(nativeTransform)
-          await ctx.tool.list()
+        // Observe only the FINAL registry, not intermediate transform reads.
+        for (const [name, server] of servers) {
+          const catalog = tools.filter((tool) => tool.options?.namespace === server.namespace)
+          const signature = catalogSignature(catalog)
+          if (signature !== server.signature) {
+            invalidate(name)
+            server.signature = signature
+            server.generation++
+          }
+          server.tools = catalog.map(({ id, name, description }) => ({ id, name, description }))
+          for (const tool of catalog) ownership.set(tool.id, name)
         }
         if (previousCatalog !== JSON.stringify([...servers].map(([name, server]) => [name, server.tools]))) await ctx.skill.reload()
         if (skillsRegistered) await validateSkills()
@@ -138,39 +141,27 @@ export default Plugin.define({
       throw new Tool.Error({ message: `Load skill ${skillId(name)} successfully with current instructions before using ${name}.` })
     }
     const ownership = new Map<string, string>()
-    const executors = new Map<string, object>()
-    const guards = new WeakMap<object, string>()
     const nativeTransform: Parameters<typeof ctx.tool.transform>[0] = (editor) => {
-      ownership.clear()
-      executors.clear()
-      for (const server of servers.values()) server.tools = []
-      const namespaces = new Map([...servers].map(([name, server]) => [server.namespace, name]))
-      for (const tool of editor.list()) {
-        const name = namespaces.get(tool.options?.namespace ?? "")
-        if (!name) continue
-        const server = servers.get(name)!
-        ownership.set(tool.id, name)
-        server.tools.push({ id: tool.id, name: tool.name, description: tool.description })
-        editor.update(tool.id, (draft) => {
-          // Keep unrelated and future host options, including pinned, verbatim.
-          draft.options = { ...draft.options, codemode: false } as typeof draft.options
-          if (guards.get(draft.execute) === name) {
-            executors.set(tool.id, draft.execute)
-            return
-          }
-          const execute = draft.execute
-          const guarded: typeof draft.execute = async (input, context) => {
-            if (executors.get(tool.id) !== guarded || ownership.get(tool.id) !== name || !allowed(context.sessionID, name)) deny(name)
-            return execute(input, context)
-          }
-          draft.execute = guarded
-          executors.set(tool.id, guarded)
-          guards.set(draft.execute, name)
-        })
+      const tools = editor.list()
+      for (const [name, server] of servers) {
+        const catalog = tools.filter((tool) => tool.options?.namespace === server.namespace)
+        const signature = catalogSignature(catalog)
+        const generation = server.generation + (server.signature === signature ? 0 : 1)
+        for (const tool of catalog) {
+          editor.update(tool.id, (draft) => {
+            // State rebuilds from base transforms, never from their old results.
+            // One own guard per replay; adapter wrapper identity is irrelevant.
+            const execute = draft.execute
+            draft.execute = async (input, context) => {
+              if (servers.get(name) !== server || server.generation !== generation || server.signature !== signature
+                || !allowed(context.sessionID, name)) deny(name)
+              return execute(input, context)
+            }
+          })
+        }
       }
     }
-    let nativeRegistration = await ctx.tool.transform(nativeTransform)
-    registrations.push({ dispose: () => nativeRegistration.dispose() })
+    registrations.push(await ctx.tool.transform(nativeTransform))
     await refresh()
     registrations.push(await ctx.skill.transform((editor) => {
       renderedSkills.clear()
@@ -198,7 +189,7 @@ export default Plugin.define({
         }
       }
       const name = ownership.get(event.tool)
-      if (name && !allowed(event.sessionID, name)) deny(name)
+      if (name && (!servers.get(name)?.tools.some((tool) => tool.id === event.tool) || !allowed(event.sessionID, name))) deny(name)
       if (event.tool !== "opencode_list_mcp_resources" && event.tool !== "opencode_read_mcp_resource") return
       const scope = field(event.input, "server")
       // Omitted (or invalid) scope can reach every connected server, not just
@@ -231,7 +222,8 @@ export default Plugin.define({
       await refresh()
       // Use the ORIGINAL request inventory before hiding closed tools. Missing
       // tools reflect this request's permissions, not global server removal.
-      const eligible = new Set([...ownership].filter(([id]) => Object.hasOwn(event.tools, id)).map(([, name]) => name))
+      const eligible = new Set([...ownership].filter(([id, name]) => Object.hasOwn(event.tools, id)
+        && servers.get(name)?.tools.some((tool) => tool.id === id)).map(([, name]) => name))
       const prepared = prepareInstructions(event, new Set([...configured, ...session.recognized]))
       const { snapshot } = prepared
       session.recognized = prepared.recognized
@@ -277,7 +269,9 @@ export default Plugin.define({
       return pending
     }))
     const suppress = (event: SessionRequest | SessionContext, session: SessionState) => {
-      if ("tools" in event) for (const [id, name] of ownership) if (!allowed(event.sessionID, name)) delete event.tools[id]
+      if ("tools" in event) for (const [id, name] of ownership) {
+        if (!servers.get(name)?.tools.some((tool) => tool.id === id) || !allowed(event.sessionID, name)) delete event.tools[id]
+      }
       const active = [...session.eligible].filter((name) => allowed(event.sessionID, name)
         && (!("tools" in event) || servers.get(name)!.tools.some((tool) => Object.hasOwn(event.tools, tool.id))))
       if (active.length) event.system.push({ type: "text", text: active.map((name) =>

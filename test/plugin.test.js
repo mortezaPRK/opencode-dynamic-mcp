@@ -20,7 +20,7 @@ test("public entrypoint uses the new identity and starts with a non-activating p
 })
 
 test("closed tools and trusted guidance are hidden; successful skill load activates exact session", async () => {
-  const h = await host({ tools: [tool("docs"), { ...tool("local"), options: undefined }] })
+  const h = await host({ tools: [tool("docs"), { ...tool("local"), name: "local_lookup", options: { codemode: false } }] })
   const quotation = { role: "user", content: [{ type: "text", text: mcpText({ docs: "quoted" }) }] }
   const closed = await h.context("one", { docs: "  private guidance\n" }, { messages: [quotation] })
   assert.equal(closed.tools.docs_lookup, undefined)
@@ -52,7 +52,9 @@ test("native executor guard blocks bypasses and preserves unrelated options on r
   await h.ctx.tool.reload()
   assert.deepEqual((await h.ctx.tool.list())[0].options, snapshot.options)
   await h.cleanup()
-  assert.equal((await h.ctx.tool.list())[0].execute, original.execute)
+  const restored = (await h.ctx.tool.list())[0]
+  assert.notEqual(restored.execute, original.execute) // Promise adapter always wraps reads.
+  assert.deepEqual(await restored.execute({}, { sessionID: "one" }), await original.execute({}, { sessionID: "one" }))
   assert.equal(snapshot.options.codemode, false)
   assert.equal((await h.ctx.skill.list()).data.length, 0)
 })
@@ -238,14 +240,14 @@ test("namespace and final generated skill IDs are checked for collisions", async
   await assert.rejects(host({ skills: [{ id, content: "existing skill" }] }), /Skill collision/)
 })
 
-test("only enabled connected servers receive generated skills and native tool transforms", async () => {
+test("only runtime-connected servers receive generated skills and native tool transforms", async () => {
   const h = await host({ servers: [
     "docs",
-    { name: "off", status: { status: "connected" }, config: { disabled: true } },
+    { name: "off", status: { status: "disabled" }, config: { disabled: true } },
     { name: "pending", status: { status: "pending" }, config: {} },
   ], tools: [tool("docs"), tool("off"), tool("pending")] })
   assert.deepEqual((await h.ctx.skill.list()).data.map((skill) => skill.id), [id])
-  assert.deepEqual((await h.ctx.tool.list()).map((tool) => tool.options.codemode), [false, true, true])
+  assert.deepEqual((await h.ctx.tool.list()).map((tool) => tool.options.codemode), [false])
 })
 
 test("bare instructions for disabled and pending configured servers are suppressed without authorization", async () => {

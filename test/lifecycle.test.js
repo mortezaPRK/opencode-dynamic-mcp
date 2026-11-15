@@ -4,6 +4,7 @@ import { host, mcpText, tool } from "./host.js"
 import { revision, skillId } from "../src/core.ts"
 import { persistence } from "../src/lifecycle.ts"
 import { Activation } from "../src/core.ts"
+import catalogs from "./fixtures/codemode-v2.3.json" with { type: "json" }
 
 const id = skillId("docs")
 const proof = (body, name = "docs") => `[opencode-dynamic-mcp-revision:${skillId(name)}:${revision(body)}]`
@@ -21,6 +22,14 @@ const changed = (body) => ({ role: "system", metadata: { notice: "instructions" 
 const auxiliary = async (h, hook, sessionID = "one", body = "obsolete") => h.fire("session", hook, {
   sessionID, system: [{ type: "text", text: `policy\n${mcpText({ docs: body })}` }],
   messages: [changed(body)], ...(hook === "title" ? {} : { tools: { docs_lookup: {}, local_lookup: {} } }),
+})
+const catalogEvent = (snapshot, catalog, hook = "context", messages = [], sessionID = "one") => ({
+  sessionID,
+  system: [{ type: "text", text: `Keep critical policy.\n${catalog}\n${mcpText({ docs: "current" })}`, metadata: {
+    experimental: { instructions: [
+      { key: "core/codemode", text: catalog }, { key: "core/mcp-guidance", text: mcpText({ docs: "current" }) },
+    ] },
+  } }], messages, ...(hook === "title" ? {} : { tools: snapshot.definitions }),
 })
 
 test("restart restores cached skills and durable activation, but requires fresh ordinary context evidence", async () => {
@@ -269,7 +278,7 @@ test("late connecting servers and removed catalogs refresh generated skills and 
   await h.cleanup()
 })
 
-test("late native conversion is reordered only when needed, without stacking own executor guards", async () => {
+test("later routing overrides are rejected rather than opportunistically reordered", async () => {
   const h = await host()
   let replays = 0
   const late = await h.ctx.tool.transform((editor) => {
@@ -278,14 +287,274 @@ test("late native conversion is reordered only when needed, without stacking own
       draft.options = { ...draft.options, codemode: true }
     })
   })
-  await h.context("one", { docs: "current" })
-  assert.equal((await h.ctx.tool.list())[0].options.codemode, false)
+  const selected = await h.snapshot()
+  assert.equal(selected.native.has("docs_lookup"), false)
+  assert.equal(selected.codeMode.has("docs_lookup"), true)
   const replayCount = replays
-  await h.context("one", { docs: "current" })
+  await assert.rejects(h.fire("session", "context", catalogEvent(selected, catalogs.contaminated)), /routing conflict.*fresh session/)
+  await assert.rejects(h.fire("session", "context", catalogEvent(selected, catalogs.contaminated)), /routing conflict.*fresh session/)
   assert.equal(replays, replayCount)
+  assert.equal((await h.ctx.tool.list())[0].options.codemode, true)
+  await late.dispose()
+  await h.cleanup()
+})
+
+test("fresh Promise wrappers do not trigger refresh edits or invalidate an advertised executor", async () => {
+  const h = await host()
+  let replays = 0
+  const observer = await h.ctx.tool.transform(() => { replays++ })
+  const selected = await h.snapshot()
+  const advertised = selected.native.get("docs_lookup")
+  assert.ok(selected.definitions.docs_lookup)
+  assert.equal(selected.codeMode.has("docs_lookup"), false)
+  const reread = (await h.ctx.tool.list())[0]
+  assert.notEqual(advertised.execute, reread.execute)
+  const initialReplays = replays
+  await h.context("one", { docs: "current" })
+  await h.call("one", "skill", { id })
+  assert.equal((await advertised.execute({}, { sessionID: "one" })).content, "docs executed")
+  for (let i = 0; i < 3; i++) await h.context("one", { docs: "current" })
+  assert.equal(replays, initialReplays)
+  await h.ctx.tool.reload()
+  await h.context("one", { docs: "current" })
+  assert.equal(replays, initialReplays + 1)
+  assert.equal((await advertised.execute({}, { sessionID: "one" })).content, "docs executed")
+  await observer.dispose()
+  await h.cleanup()
+})
+
+test("captured contaminated Code Mode inventory stays rejected after a background routing correction", async () => {
+  const h = await host()
+  const late = await h.ctx.tool.transform((editor) => {
+    for (const entry of editor.list()) editor.update(entry.id, (draft) => {
+      draft.options = { ...draft.options, codemode: true }
+    })
+  })
+  const captured = await h.snapshot()
+  assert.equal(captured.definitions.docs_lookup, undefined)
+  assert.ok(captured.definitions.execute)
+  assert.deepEqual(captured.codeMode.get("docs_lookup").input, { type: "object", properties: {} })
+  await late.dispose()
+  await h.refresh()
+  assert.equal((await h.snapshot()).codeMode.has("docs_lookup"), false)
+  assert.equal(captured.codeMode.has("docs_lookup"), true)
+  assert.equal(captured.definitions.docs_lookup, undefined)
+  const event = catalogEvent(captured, catalogs.contaminated)
+  const original = structuredClone(event)
+  await assert.rejects(h.fire("session", "context", event), /routing conflict.*fresh session/)
+  assert.deepEqual(event, original)
+  await assert.rejects(h.fire("session", "context", catalogEvent(captured, catalogs.contaminated)), /routing conflict.*fresh session/)
+  await h.cleanup()
+})
+
+test("MCP producer policy is native before snapshots, including pending and persisted-disabled servers", async () => {
+  const h = await host({ servers: ["docs", { name: "off", config: { disabled: true }, status: { status: "disabled" } },
+    { name: "pending", config: {}, status: { status: "pending" } }], tools: [tool("docs"), tool("off"), tool("pending"), tool("local")] })
+  let observed
+  const observer = await h.ctx.mcp.transform((editor) => { observed = editor.list().map(([name, config]) => [name, config.codemode]) })
+  await h.ctx.mcp.list()
+  assert.deepEqual(observed, [["docs", false], ["off", false], ["pending", false]])
+  assert.equal(h.config[1].config.disabled, true)
+  assert.equal(h.config[1].config.codemode, undefined)
+  const selected = await h.snapshot()
+  assert.ok(selected.native.has("docs_lookup"))
+  assert.equal(selected.codeMode.has("docs_lookup"), false)
+  assert.equal(selected.codeMode.has("local_lookup"), true)
+  const event = catalogEvent(selected, catalogs.safe)
+  await h.fire("session", "context", event)
+  assert.equal(event.tools.docs_lookup, undefined)
+  assert.ok(event.tools.execute)
+  assert.match(event.system[0].text, /tools.local.lookup/)
+  h.config[1].status = { status: "connected" }
+  h.config[2].status = { status: "connected" }
+  await h.refresh()
+  const later = await h.snapshot()
+  assert.ok(later.native.has("off_lookup"))
+  assert.ok(later.native.has("pending_lookup"))
+  assert.equal(later.codeMode.has("off_lookup"), false)
+  assert.equal(later.codeMode.has("pending_lookup"), false)
+  await observer.dispose()
+  await h.cleanup()
+})
+
+test("all four hooks atomically reject full, none-shown, and unsupported recognized Code Mode baselines", async () => {
+  const h = await host()
+  for (const hook of ["context", "compaction", "generate", "title"]) {
+    for (const catalog of [catalogs.contaminated, catalogs.noneShown, "# Code Mode\n- docs (unsupported listing)"]) {
+      await h.context("one", { docs: "current" })
+      await h.call("one", "skill", { id })
+      const event = catalogEvent(await h.snapshot(), catalog, hook)
+      const original = structuredClone(event)
+      const system = event.system
+      await assert.rejects(h.fire("session", hook, event), /routing conflict.*Remove.*fresh session/)
+      assert.deepEqual(event, original)
+      assert.equal(event.system, system)
+      assert.equal(h.storage.get("instructions/docs").body, "current")
+      await assert.rejects(h.call("one", "docs_lookup"), /Load skill/)
+    }
+    const invalid = catalogEvent(await h.snapshot(), catalogs.safe, hook)
+    invalid.system[0].metadata.experimental.instructions[0].text = null
+    await assert.rejects(h.fire("session", hook, invalid), /unsupported core\/codemode evidence/)
+    const metadataOnly = catalogEvent(await h.snapshot(), catalogs.contaminated, hook)
+    metadataOnly.system[0].text = `Keep critical policy.\n${mcpText({ docs: "current" })}`
+    const original = structuredClone(metadataOnly)
+    await assert.rejects(h.fire("session", hook, metadataOnly), /routing conflict.*fresh session/)
+    assert.deepEqual(metadataOnly, original)
+  }
+  await h.cleanup()
+})
+
+test("outgoing SYSTEM catalog history cannot be folded away by later removals or replacements", async () => {
+  const h = await host()
+  for (const hook of ["context", "compaction", "generate", "title"]) {
+    for (const update of [catalogs.addedNamespace, catalogs.changedListing, catalogs.addedListing, catalogs.removedListing, catalogs.removedNamespace]) {
+      const messages = [update, catalogs.removedAll].map((text) => ({ role: "system", content: [{ type: "text", text }] }))
+      const event = catalogEvent(await h.snapshot(), catalogs.safe, hook, messages)
+      const original = structuredClone(event)
+      await assert.rejects(h.fire("session", hook, event), /routing conflict.*fresh session/)
+      assert.deepEqual(event, original)
+    }
+  }
+  await h.cleanup()
+})
+
+test("Code Mode guard recognizes bracket namespaces and retains managed names after configuration removal", async () => {
+  const h = await host({ servers: ["docs-api"], tools: [tool("docs-api")] })
+  h.config.splice(0)
+  await h.refresh()
+  const event = catalogEvent(await h.snapshot(), catalogs.bracketNamespace)
+  await assert.rejects(h.fire("session", "context", event), /namespace docs-api.*fresh session/)
+  const listingOnly = catalogs.bracketNamespace.split("\n").find((line) => line.includes('tools["docs-api"]'))
+  await assert.rejects(h.fire("session", "context", catalogEvent(await h.snapshot(), listingOnly)), /namespace docs-api/)
+  await h.cleanup()
+})
+
+test("catalog quotations are not evidence; healthy closed MCP retains unrelated Code Mode execution", async () => {
+  const h = await host({ tools: [tool("docs"), tool("local")] })
+  const selected = await h.snapshot()
+  const messages = ["user", "assistant"].map((role) => ({ role, content: [{ type: "text", text: catalogs.contaminated }] }))
+  const event = catalogEvent(selected, catalogs.safe, "context", messages)
+  await h.fire("session", "context", event)
+  assert.equal(event.tools.docs_lookup, undefined)
+  assert.ok(event.tools.execute)
+  assert.equal(event.messages[0], messages[0])
+  assert.equal(event.messages[1], messages[1])
+  assert.equal(selected.codeMode.has("docs_lookup"), false)
+  assert.equal(selected.codeMode.has("local_lookup"), true)
+  assert.match(event.system[0].text, /tools.local.lookup/)
+  await h.cleanup()
+})
+
+test("routing recognition normalizes MCP names without matching unrelated namespace prefixes", async () => {
+  const h = await host({ servers: ["docs.api"], tools: [tool("docs_api"), tool("docs_api2"), tool("local")] })
+  const selected = await h.snapshot()
+  assert.equal(selected.codeMode.has("docs_api_lookup"), false)
+  const contaminated = catalogs.noneShown.replaceAll("- docs (", "- docs_api (")
+  await assert.rejects(h.fire("session", "context", catalogEvent(selected, contaminated)), /namespace docs_api/)
+  const unrelated = catalogs.contaminated.replaceAll("docs", "docs_api2")
+  const healthy = catalogEvent(selected, unrelated)
+  await h.fire("session", "context", healthy)
+  assert.ok(healthy.tools.execute)
+  assert.equal(healthy.tools.docs_api_lookup, undefined)
+  await h.cleanup()
+})
+
+test("later MCP config overrides are rejected request-locally, even after the override is removed", async () => {
+  const h = await host()
+  const override = await h.ctx.mcp.transform((editor) => editor.update("docs", (config) => { config.codemode = true }))
+  const captured = await h.snapshot()
+  assert.equal(captured.codeMode.has("docs_lookup"), true)
+  await override.dispose()
+  await h.refresh()
+  assert.equal((await h.snapshot()).codeMode.has("docs_lookup"), false)
+  await Promise.all(["one", "two"].map(async (sessionID) => {
+    const event = catalogEvent(captured, catalogs.noneShown, "context", [], sessionID)
+    await assert.rejects(h.fire("session", "context", event), /routing conflict.*fresh session/)
+  }))
+  await h.context("fresh", { docs: "current" })
+  await assert.rejects(h.call("fresh", "docs_lookup"), /Load skill/)
+  await h.cleanup()
+})
+
+test("observed structural catalog changes revoke old executors, including schema A-B-A", async () => {
+  const h = await host()
+  const original = h.tools[0]
+  await h.context("one", { docs: "current" })
+  await h.call("one", "skill", { id })
+  const advertised = (await h.ctx.tool.list())[0]
+  h.tools[0] = { ...original, input: { type: "object", properties: { query: { type: "string" } } } }
+  await h.refresh()
+  await assert.rejects(advertised.execute({}, { sessionID: "one" }), /Load skill/)
+  await h.context("one", { docs: "current" })
+  await h.call("one", "docs_lookup")
+  const second = (await h.ctx.tool.list())[0]
+  h.tools[0] = original
+  await h.refresh()
+  await h.context("one", { docs: "current" })
+  await h.call("one", "docs_lookup")
+  await assert.rejects(advertised.execute({}, { sessionID: "one" }), /Load skill/)
+  await assert.rejects(second.execute({}, { sessionID: "one" }), /Load skill/)
+  await h.cleanup()
+})
+
+test("runtime connected overrides persisted disabled:true and still receives closed native guards", async () => {
+  const h = await host({ servers: [{ name: "docs", config: { disabled: true }, status: { status: "disabled" } }] })
+  assert.equal(await h.skill(id), undefined)
+  h.config[0].status = { status: "connected" }
+  await h.refresh()
+  const native = (await h.ctx.tool.list())[0]
+  assert.equal(native.options.codemode, false)
+  assert.ok(await h.skill(id))
+  await assert.rejects(native.execute({}, { sessionID: "one" }), /Load skill/)
+  await assert.rejects(h.call("one", "docs_lookup"), /Load skill/)
+  const closed = await h.context("one", { docs: "current" })
+  assert.equal(closed.tools.docs_lookup, undefined)
   await h.call("one", "skill", { id })
   await h.call("one", "docs_lookup")
-  await late.dispose()
+  await h.cleanup()
+  const alreadyConnected = await host({ servers: [{ name: "docs", config: { disabled: true }, status: { status: "connected" } }] })
+  assert.ok(await alreadyConnected.skill(id))
+  assert.equal((await alreadyConnected.ctx.tool.list())[0].options.codemode, false)
+  await assert.rejects(alreadyConnected.call("one", "docs_lookup"), /Load skill/)
+  await alreadyConnected.cleanup()
+})
+
+test("observed disconnect invalidates every session's evidence, not durable grants or cache", async () => {
+  const h = await host()
+  const resources = (sessionID) => h.fire("tool", "execute.before", {
+    sessionID, tool: "opencode_read_mcp_resource", input: { server: "docs", uri: "resource:test" },
+  })
+  for (const sessionID of ["one", "two"]) {
+    await h.context(sessionID, { docs: "A" })
+    await h.call(sessionID, "skill", { id })
+  }
+  h.config[0].status = { status: "pending" }
+  await h.refresh()
+  for (const sessionID of ["one", "two"]) {
+    assert.equal(h.storage.get(`session/${sessionID}`).active.docs, revision("A"))
+    await assert.rejects(h.call(sessionID, "docs_lookup"), /Load skill/)
+  }
+  assert.equal(h.storage.get("instructions/docs").body, "A")
+  h.config[0].status = { status: "connected" }
+  await h.refresh()
+  const reconnected = (await h.ctx.tool.list())[0]
+  for (const sessionID of ["one", "two"]) {
+    await h.after(sessionID, { id }, { content: proof("A") })
+    await assert.rejects(reconnected.execute({}, { sessionID }), /Load skill/)
+    await assert.rejects(resources(sessionID), /Load skill/)
+    const aux = await auxiliary(h, "compaction", sessionID, "A")
+    assert.equal(aux.tools.docs_lookup, undefined)
+  }
+  await h.context("one", { docs: "A" })
+  await reconnected.execute({}, { sessionID: "one" })
+  await resources("one")
+  await assert.rejects(resources("two"), /Load skill/)
+  await h.context("two", { docs: "B" })
+  await assert.rejects(reconnected.execute({}, { sessionID: "two" }), /Load skill/)
+  await h.after("two", { id }, { content: proof("A") })
+  await assert.rejects(resources("two"), /Load skill/)
+  await h.call("two", "skill", { id })
+  await resources("two")
   await h.cleanup()
 })
 

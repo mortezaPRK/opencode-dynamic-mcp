@@ -214,3 +214,36 @@ test("empty removal payloads are unknown even when the heading has no trailing s
   assert.deepEqual([...fold([]).servers], [])
   assert.deepEqual([...fold(inventory("A"), ["MCP server instructions are no longer available."]).servers], [])
 })
+
+test("unrelated eligible blocks preceding the first MCP heading stay untouched", () => {
+  const unrelated = '<server name="other">KEEP</server>'
+  const update = `Unrelated source:\n${unrelated}\n${changed}\n${server("B")}`
+  const parsed = parseInstructions(update, eligible)
+  assert.equal(parsed.status, "known")
+  assert.deepEqual(parsed.entries, [{ name: "docs", body: "B" }])
+  assert.equal(parsed.blocks[0].strip, false)
+  assert.equal(parsed.stripped, `Unrelated source:\n${unrelated}\n${changed}\n`)
+  assert.deepEqual([...fold(inventory("A"), [update]).servers], [["docs", "B"]])
+})
+
+test("a heading quoted in an opaque body does not create a headed message", () => {
+  const body = `\n${changed}\n`
+  const text = `${server("standalone", "other")}\n${server(body)}`
+  const parsed = parseInstructions(text, eligible)
+  assert.equal(parsed.status, "known")
+  assert.deepEqual(parsed.entries, [{ name: "other", body: "standalone" }, { name: "docs", body }])
+  assert.equal(parsed.stripped, "\n")
+  assert.deepEqual([...fold(inventory("A"), [text]).servers], [["docs", "A"]])
+})
+
+test("unsupported blocks invalidate active groups even after a valid payload", () => {
+  const unsupported = server("KEEP", "ineligible")
+  for (const heading of [added, changed]) {
+    assert.equal(fold(inventory("A"), [`${heading}\n${unsupported}`]).status, "unknown")
+    assert.equal(fold(inventory("A"), [`${heading}\n${server("B")}\n${unsupported}`]).status, "unknown")
+    assert.equal(fold(inventory("A"), [`${heading}\n${server("B")}\n${wrapper(server("X", "other"))}`]).status, "unknown")
+    const ended = `${heading}\n${server("B")}\nUnrelated source:\n${unsupported}`
+    assert.deepEqual([...fold(inventory("A"), [ended]).servers], [["docs", "B"]])
+    assert.equal(parseInstructions(ended, eligible).stripped, `${heading}\n\nUnrelated source:\n${unsupported}`)
+  }
+})

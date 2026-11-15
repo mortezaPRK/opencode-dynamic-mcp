@@ -8,6 +8,7 @@ const wrapper = (body) => `<mcp_instructions>${body}</mcp_instructions>`
 const inventory = (body) => [{ key: "core/mcp-guidance", text: wrapper(server(body)) }]
 const changed = "The following MCP server instructions have changed. Each entry replaces the previously listed server with the same name:"
 const added = "New MCP server instructions are available in addition to those previously listed:"
+const replaced = "The available MCP server instructions have changed. This list supersedes the previous one."
 const fold = (baseline, updates = []) => reconstructInstructions(baseline, updates, eligible)
 
 test("fold baseline A + update B, and A + B + A, without resurrecting historical revisions", () => {
@@ -60,7 +61,6 @@ test("additions preserve other servers, full replacement drops absent entries, s
   const initial = [{ key: "core/mcp-guidance", text: wrapper(server("A") + server("X", "other")) }]
   assert.deepEqual([...fold(initial, [`${changed}\n${server("B")}`]).servers], [["docs", "B"], ["other", "X"]])
   assert.deepEqual([...fold(inventory("A"), [`${added}\n${server("X", "other")}`]).servers], [["docs", "A"], ["other", "X"]])
-  const replaced = "The available MCP server instructions have changed. This list supersedes the previous one."
   assert.deepEqual([...fold(initial, [`${replaced}\n${wrapper(server("B"))}`]).servers], [["docs", "B"]])
   assert.deepEqual([...fold([], [wrapper(server("B"))]).servers], [["docs", "B"]])
 })
@@ -131,4 +131,48 @@ test("reconstruction does not mutate frozen baseline, updates or eligible names"
   assert.equal(reconstructInstructions(baseline, updates, names).servers.get("docs"), "B")
   assert.deepEqual(names, eligible)
   assert.equal(baseline[0].text, wrapper(server("A")))
+})
+
+test("recognized update headings require a supported payload in the same message", () => {
+  for (const heading of [added, changed, replaced]) {
+    for (const payload of ["", "\n\n", '\n<Server name="docs">B</Server>', "\nUnrelated source:"]) {
+      assert.equal(fold(inventory("A"), [heading + payload]).status, "unknown", heading + payload)
+    }
+    assert.equal(fold(inventory("A"), [heading, wrapper(server("B"))]).status, "unknown")
+  }
+  assert.equal(fold(inventory("A"), [`${replaced}\n${server("B")}`]).status, "unknown")
+  for (const heading of [added, changed]) {
+    assert.equal(fold(inventory("A"), [`${heading}\n${wrapper(server("B"))}`]).status, "unknown")
+    assert.equal(fold(inventory("A"), [`${heading}\n${server("B", "unrelated")}`]).status, "unknown")
+    assert.equal(fold(inventory("A"), [`${heading}\n${changed}\n${server("B")}`]).status, "unknown")
+  }
+  assert.deepEqual([...fold(inventory("A"), [`${replaced}\n${wrapper("")}`]).servers], [])
+})
+
+test("unrelated top-level text ends an MCP group without consuming the next source's blocks", () => {
+  const baseline = [{ key: "core/mcp-guidance", text: wrapper(server("A") + server("X", "other")) }]
+  const update = `${changed}\n${server("B")}\n\nUnrelated source:\n${server("NOT_MCP", "other")}`
+  assert.deepEqual([...fold(baseline, [update]).servers], [["docs", "B"], ["other", "X"]])
+  // A later recognized heading starts a new group within the same combined system message.
+  const resumed = `${update}\n\n${changed}\n${server("Y", "other")}`
+  assert.deepEqual([...fold(baseline, [resumed]).servers], [["docs", "B"], ["other", "Y"]])
+  const interrupted = `${changed}\nUnrelated source:\n${server("B")}`
+  assert.equal(fold(baseline, [interrupted]).status, "unknown")
+})
+
+test("duplicate bare entries fail within an update, while chronological messages may repeat a name", () => {
+  for (const heading of [added, changed]) {
+    const duplicate = `${heading}\n${server("B")}\n\n${server("C")}`
+    assert.equal(fold(inventory("A"), [duplicate]).status, "unknown")
+  }
+  const acrossGroups = `${added}\n${server("B")}\n${changed}\n${server("C")}`
+  assert.equal(fold(inventory("A"), [acrossGroups]).status, "unknown")
+  const chronological = [`${changed}\n${server("B")}`, `${changed}\n${server("A")}`]
+  assert.deepEqual([...fold(inventory("A"), chronological).servers], [["docs", "A"]])
+})
+
+test("body text remains opaque and blank lines do not end a supported MCP group", () => {
+  const body = `\nUnrelated source:\n${changed}\nMCP server instructions are no longer available.\n`
+  const update = `${changed}\n${server(body)}\n\n${server("X", "other")}`
+  assert.deepEqual([...fold(inventory("A"), [update]).servers], [["docs", body], ["other", "X"]])
 })

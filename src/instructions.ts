@@ -142,14 +142,26 @@ export function reconstructInstructions(
     const parsed = parseInstructions(text, eligible)
     if (parsed.status !== "known") return unknown("malformed MCP update")
     let offset = 0
-    let delta = false
+    let group: "delta" | "replacement" | undefined
+    let needsPayload = false
     let failure = false
+    // One source update per message; repeated names across later messages are valid.
+    const seen = new Set<string>()
+    const endGroup = () => {
+      if (needsPayload) failure = true
+      group = undefined
+      needsPayload = false
+    }
     const notices = (part: string) => {
       for (const line of part.split(/\r?\n/).map((line) => line.trim())) {
-        if (line === added || line === changed) delta = true
-        else if (line === replaced) delta = false
-        else if (line === removedAll) { servers.clear(); delta = false }
+        if (!line) continue
+        if (line === added || line === changed || line === replaced) {
+          endGroup()
+          group = line === replaced ? "replacement" : "delta"
+          needsPayload = true
+        } else if (line === removedAll) { endGroup(); servers.clear() }
         else if (line.startsWith(removedPrefix)) {
+          endGroup()
           if (!line.endsWith(".")) { failure = true; continue }
           const names = line.slice(removedPrefix.length, -1).split(", ")
           // The renderer doesn't escape names. Delimiters in eligible names are ambiguous.
@@ -158,15 +170,18 @@ export function reconstructInstructions(
             continue
           }
           for (const name of names) servers.delete(name)
-          delta = false
-        }
+        } else endGroup() // V2 joins unrelated source updates into this same message.
       }
     }
     for (const block of parsed.blocks) {
       notices(text.slice(offset, block.start))
-      if (block.kind === "wrapper") servers.clear()
-      if (block.kind === "wrapper" || delta) {
-        const seen = new Set<string>()
+      if (block.kind === "wrapper") {
+        if (group === "delta") failure = true
+        needsPayload = false
+        servers.clear()
+      } else if (group === "replacement" || !block.entries.length) endGroup()
+      if (block.kind === "wrapper" || group === "delta") {
+        needsPayload = false
         for (const entry of block.entries) {
           if (seen.has(entry.name)) failure = true
           seen.add(entry.name)
@@ -174,10 +189,12 @@ export function reconstructInstructions(
           eligible.add(entry.name)
         }
       }
+      if (block.kind === "wrapper") endGroup()
       offset = block.end
     }
     notices(text.slice(offset))
-    if (failure) return unknown("ambiguous MCP removal or duplicate update")
+    endGroup()
+    if (failure) return unknown("unsupported MCP payload, ambiguous removal or duplicate update")
   }
   return { status: "known", servers }
 }

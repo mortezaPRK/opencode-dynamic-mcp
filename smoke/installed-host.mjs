@@ -3,6 +3,7 @@ import assert from "node:assert/strict"
 import { lstat, readFile } from "node:fs/promises"
 import { userInfo } from "node:os"
 import { join } from "node:path"
+import { setTimeout as delay } from "node:timers/promises"
 
 const root = process.cwd()
 const location = { directory: join(root, "workspace") }
@@ -37,10 +38,17 @@ const denyFetch = async (input) => {
 // transport does not use global fetch. npm installation has already finished.
 globalThis.fetch = denyFetch
 const { OpenCode } = await import("@opencode/sdk")
+const startupLogs = { warnings: 0, errors: 0, normalizationDiagnostics: 0, pluginLoadFailures: 0 }
 const host = await OpenCode.create({
   // The SDK defaults ctx.app.version to "unknown", not its package version.
   app: { name: "opencode", version: sdk.version, channel: "stable" },
-  log: { level: "warn", emit: (entry) => console.error(entry) },
+  // Count diagnostics without printing config values, commands, credentials or causes.
+  log: { level: "warn", emit: (entry) => {
+    if (entry.level === "warn") startupLogs.warnings++
+    if (entry.level === "error" || entry.level === "fatal") startupLogs.errors++
+    if (entry.message === "configuration normalization diagnostic") startupLogs.normalizationDiagnostics++
+    if (entry.message === "failed to load plugin") startupLogs.pluginLoadFailures++
+  } },
   models: { fetch: false },
   database: { path: join(root, "state", "host.sqlite") },
   config: {
@@ -60,13 +68,44 @@ const host = await OpenCode.create({
   fs: { filewatcher: false, fff: false },
   fetch: denyFetch,
 })
+let phase = "config"
+let configSummary
+let servers
+let skills
+let plugins
 try {
-  const servers = await host.mcp.list({ location })
-  assert.equal(servers.data.find((server) => server.name === "docs")?.status.status, "connected", JSON.stringify(servers))
-  const skills = await host.skill.list({ location })
+  const entries = await host.config.get({ location }, { signal: AbortSignal.timeout(5000) })
+  const documents = entries.filter((entry) => entry.type === "document")
+  configSummary = {
+    documents: documents.length,
+    fixtureConfigured: documents.some((entry) => entry.info.mcp?.servers?.docs?.type === "local"),
+    pluginConfigured: documents.some((entry) => entry.info.plugins?.some((plugin) =>
+      (typeof plugin === "string" ? plugin : plugin.package) === join(root, "node_modules", "opencode-dynamic-mcp"))),
+  }
+  assert.ok(configSummary.fixtureConfigured, "SDK must load the isolated fixture configuration")
+  assert.ok(configSummary.pluginConfigured, "SDK must load the installed plugin configuration")
+  phase = "startup"
+  // In public 2.3.0 these list routes return snapshots, not activation barriers.
+  // Wait for real connected/active/registered states, never infer readiness from time.
+  const deadline = performance.now() + 15_000
+  const options = { signal: AbortSignal.timeout(15_000) }
+  do {
+    servers = await host.mcp.list({ location }, options)
+    skills = await host.skill.list({ location }, options)
+    plugins = await host.plugin.list({ location }, options)
+    const installed = plugins.data.find((plugin) => plugin.id === "opencode-dynamic-mcp")
+    assert.notEqual(installed?.state.status, "failed", "installed plugin setup failed")
+    if (servers.data.find((server) => server.name === "docs")?.status.status === "connected"
+      && installed?.state.status === "active"
+      && skills.data.some((skill) => skill.path.startsWith("skill://opencode-dynamic-mcp/"))) break
+    await delay(50)
+  } while (performance.now() < deadline)
+  assert.equal(servers.data.find((server) => server.name === "docs")?.status.status, "connected", "fixture MCP must connect within 15 seconds")
+  assert.equal(plugins.data.find((plugin) => plugin.id === "opencode-dynamic-mcp")?.state.status, "active", "installed plugin must finish setup within 15 seconds")
   const generated = skills.data.find((skill) => skill.path.startsWith("skill://opencode-dynamic-mcp/"))
   assert.ok(generated, "installed package must register a native skill in the real host")
   assert.match(generated.content, /NOT an empty capability/)
+  phase = "skill-load"
   const session = await host.sessions.create({ location })
   // This route loads native skill content but deliberately does not resume a model.
   await host.experimental.session.skill({ sessionID: session.id, id: generated.id, resume: false })
@@ -74,6 +113,16 @@ try {
   assert.ok(messages.data.some((message) => message.type === "skill" && message.skill === generated.id && message.text === generated.content), "native load route must persist the exact skill content")
   assert.equal(requests, 0, "host must not need any outbound HTTP requests")
   console.log("Embedded host: installed plugin, connected local MCP, registered and loaded native skill (no generation)")
+} catch (error) {
+  console.error("Embedded startup diagnostics:", JSON.stringify({
+    phase, sdk: sdk.version, config: configSummary, outboundRequests: requests,
+    fixtureProcessStarted: await lstat(join(root, "fixture.pid")).then(() => true, () => false),
+    fixtureStatus: servers?.data.find((server) => server.name === "docs")?.status.status ?? "not-listed",
+    pluginState: plugins?.data.find((plugin) => plugin.id === "opencode-dynamic-mcp")?.state.status ?? "not-listed",
+    generatedSkills: skills?.data.filter((skill) => skill.path.startsWith("skill://opencode-dynamic-mcp/")).length ?? 0,
+    logs: startupLogs,
+  }))
+  throw error
 } finally {
   await Promise.race([
     host.close(),

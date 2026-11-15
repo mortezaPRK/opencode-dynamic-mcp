@@ -19,8 +19,9 @@ The package is not published to npm. Keep your existing MCP configuration unchan
 
 Ask the agent to use a connected MCP server. It must successfully load that
 server's generated skill before calling its tools or accessing its resources.
-Activation is per session and instruction revision: changed instructions require
-loading the skill again. Other sessions are not activated.
+Activation is per session and instruction revision: after instructions change,
+reload using the `skill` tool; attachments and API loads do not replace an existing
+activation. Other sessions are not activated.
 
 OpenCode's existing permissions remain in force. Once activated, tool schemas
 consume context; this reduces unopened context, not all MCP context.

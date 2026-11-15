@@ -91,8 +91,14 @@ export async function host({ servers = ["docs"], tools = [tool("docs")], skills 
   const prepareSkill = async (input) => {
     const skill = (await skillRegistry.list()).find((skill) => skill.id === input.id)
     if (!skill) throw new Error(`Unable to load skill ${input.id}`)
-    const content = `Loaded skill:\n${skill.content}`
-    return { output: { directory: skill.path, content }, content, metadata: { name: skill.name, directory: skill.path } }
+    const directory = skill.path.startsWith("skill://") ? `skill://${skill.id}` : skill.path
+    const content = [
+      `<skill_content name="${skill.name}">`, `# Skill: ${skill.name}`, "", skill.content.trim(), "",
+      `Base directory for this skill: ${directory}`,
+      "Relative paths in this skill (e.g., scripts/, reference/) are relative to this base directory.",
+      "Note: file list is sampled.", "", "<skill_files>", "</skill_files>", "</skill_content>",
+    ].join("\n")
+    return { output: { directory, content }, content, metadata: { name: skill.name, directory } }
   }
   const nativeSkill = {
     id: "skill", name: "skill", description: "Load a skill", input: { type: "object", properties: {} },

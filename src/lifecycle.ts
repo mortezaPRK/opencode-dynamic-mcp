@@ -52,16 +52,19 @@ export function persistence(storage: Plugin.Context["storage"]) {
   }
 }
 
-/** Resolved native records/attachments only: no plain user text or failed tool calls. */
+/** Fold latest successful native record per skill BEFORE inspecting proof text.
+ * Context can be compacted/partial; the seed callback must never replace an
+ * existing grant and must check the live activation map after this async read.
+ */
 export async function restoreHistory(
   ctx: Plugin.Context, id: string,
-  accept: (id: string, content: string) => boolean,
+  seed: (id: string, content: string) => boolean,
 ): Promise<boolean> {
-  let changed = false
+  const latest = new Map<string, string>()
   for (const message of await ctx.session.context({ sessionID: id })) {
-    if (message.type === "skill") changed = accept(message.skill, message.text) || changed
+    if (message.type === "skill") latest.set(message.skill, message.text)
     if (message.type === "user") for (const skill of message.skills ?? []) {
-      if (typeof skill.text === "string") changed = accept(skill.id, skill.text) || changed
+      if (typeof skill.text === "string") latest.set(skill.id, skill.text)
     }
     if (message.type !== "assistant") continue
     for (const part of message.content) {
@@ -69,8 +72,10 @@ export async function restoreHistory(
       const skill = part.state.input.id
       if (typeof skill !== "string") continue
       const content = part.state.content.filter((part) => part.type === "text").map((part) => part.text).join("\n")
-      changed = accept(skill, content) || changed
+      latest.set(skill, content)
     }
   }
+  let changed = false
+  for (const [id, content] of latest) changed = seed(id, content) || changed
   return changed
 }

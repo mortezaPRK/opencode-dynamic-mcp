@@ -5,6 +5,7 @@ import { marker, persistence, restoreHistory, type Guidance, type SessionState }
 import type { SessionRequest, SessionContext } from "@opencode/plugin/promise/session"
 import { field, prepareInstructions, text } from "./requests.ts"
 import { catalogSignature, generatedSkill, nativeRouting, type ManagedServer } from "./catalog.ts"
+import { readOwnedRevision } from "./proof.ts"
 
 const resourceHelper = (id: string) => id === "opencode_list_mcp_resources" || id === "opencode_read_mcp_resource"
 
@@ -41,6 +42,8 @@ export default Plugin.define({
     const loads = new Map<string, Promise<SessionState>>()
     const contexts = new Map<string, Promise<void>>()
     const skillNames = new Map<string, string>()
+    const ownedSkillName = (id: string) => skillNames.get(id)
+      ?? [...configured].find((name) => skillId(name) === id)
     const invalidate = (name: string) => {
       for (const session of sessions.values()) {
         session.eligible.delete(name)
@@ -165,8 +168,7 @@ export default Plugin.define({
           const execute = draft.execute
           draft.execute = async (input, context) => {
             const id = field(input, "id")
-            const name = typeof id === "string" ? skillNames.get(id)
-              ?? [...configured].find((name) => skillId(name) === id) : undefined
+            const name = typeof id === "string" ? ownedSkillName(id) : undefined
             if (!name) return execute(input, context)
             await state(context.sessionID)
             await refresh()
@@ -246,7 +248,19 @@ export default Plugin.define({
       if (name && (!servers.get(name)?.tools.some((tool) => tool.id === event.tool) || !allowed(event.sessionID, name))) deny(name)
       if (resourceHelper(event.tool)) await guardResources(event.sessionID, event.input)
     }))
-    const accept = (session: SessionState, id: string, content: string) => {
+    // History/API events have no ordering provenance against a Tool completion.
+    // Check the CURRENT map here, not a copy taken before the history/API await.
+    const seed = (sessionID: string, session: SessionState, id: string, content: string) => {
+      const name = ownedSkillName(id)
+      if (!name || disposed || deleted.has(sessionID)) return false
+      const revision = readOwnedRevision(content, id)
+      if (!revision || Object.hasOwn(session.activation.serialize().active, name)) return false
+      // This may be stale/unknown relative to guidance. allowed() still requires
+      // known, eligible, ready evidence for this EXACT revision before execution.
+      session.activation.open(name, revision)
+      return true
+    }
+    const acceptTool = (session: SessionState, id: string, content: string) => {
       const name = skillNames.get(id)
       if (!name) return false
       const server = servers.get(name)!
@@ -260,7 +274,7 @@ export default Plugin.define({
       if (event.tool !== "skill" || event.status !== "completed") return
       const id = field(event.input, "id")
       const session = await state(event.sessionID)
-      if (!deleted.has(event.sessionID) && typeof id === "string" && accept(session, id, text(event.result.content)))
+      if (!deleted.has(event.sessionID) && typeof id === "string" && acceptTool(session, id, text(event.result.content)))
         await durable.saveActivation(event.sessionID, session.activation)
     }))
     const context = async (event: SessionContext) => {
@@ -297,7 +311,7 @@ export default Plugin.define({
         await validateSkills()
       }
       if (!deleted.has(event.sessionID) && session.known
-        && await restoreHistory(ctx, event.sessionID, (id, content) => accept(session, id, content))
+        && await restoreHistory(ctx, event.sessionID, (id, content) => seed(event.sessionID, session, id, content))
         && !deleted.has(event.sessionID))
         await durable.saveActivation(event.sessionID, session.activation)
       event.system = prepared.system
@@ -355,7 +369,7 @@ export default Plugin.define({
         } else if (event.type === "session.skill.activated") {
           const { sessionID, id, text } = event.data
           const session = await state(sessionID)
-          if (!deleted.has(sessionID) && accept(session, id, text)) await durable.saveActivation(sessionID, session.activation)
+          if (seed(sessionID, session, id, text)) await durable.saveActivation(sessionID, session.activation)
         } else await refresh()
       }
     })()

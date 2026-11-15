@@ -65,10 +65,12 @@ test("concurrent first loads share state, per-session snapshots do not overwrite
   })))
   assert.equal(loads, 1)
   await Promise.all([h.context("one", { docs: "D", mail: "M" }), h.context("two", { docs: "D", mail: "M" })])
+  const docs = (await h.skill(id)).content
+  const mail = (await h.skill(skillId("mail"))).content
   await Promise.all([
-    h.after("one", { id }, { content: proof("D") }),
-    h.after("one", { id: skillId("mail") }, { content: proof("M", "mail") }),
-    h.after("two", { id }, { content: proof("D") }),
+    h.after("one", { id }, { content: docs }),
+    h.after("one", { id: skillId("mail") }, { content: mail }),
+    h.after("two", { id }, { content: docs }),
   ])
   assert.deepEqual(h.storage.get("session/one").active, { docs: revision("D"), mail: revision("M") })
   assert.deepEqual(h.storage.get("session/two").active, { docs: revision("D") })
@@ -207,6 +209,44 @@ test("old plugin reinjections are removed from trusted system text, even after t
   await h.cleanup()
 })
 
+test("split loaded-MCP reinjections use logical text ranges and preserve policies, metadata, and nontext parts", async () => {
+  const h = await host()
+  const metadata = { policy: "keep" }
+  const file = { type: "file", uri: "file:policy", mime: "text/plain" }
+  const loaded = `<loaded_mcp_skill name="${id}">\nold secret body\n</loaded_mcp_skill>`
+  const split = loaded.indexOf("secret")
+  for (const hook of ["context", "compaction", "generate", "title"]) {
+    const system = [{ type: "text", text: `Keep system policy.\n${loaded.slice(0, split)}`, metadata: {
+      experimental: { instructions: [{ key: "core/mcp-guidance", text: mcpText({ docs: "current" }) }] },
+    } }, { type: "text", text: `${loaded.slice(split)}\nKeep final system policy.` }]
+    const content = [
+      { type: "text", text: `Keep message policy.\n${loaded.slice(0, split)}`, metadata }, file,
+      { type: "text", text: `${loaded.slice(split)}\nKeep final message policy.`, metadata },
+    ]
+    const quotation = { role: "user", content }
+    const event = { sessionID: "one", system, messages: [{ role: "system", metadata, content }, quotation],
+      ...(hook === "title" ? {} : { tools: { docs_lookup: {} } }),
+    }
+    await h.fire("session", hook, event)
+    assert.equal(event.system[0].text, "Keep system policy.\n")
+    assert.equal(event.system[1].text, "\nKeep final system policy.")
+    assert.equal(event.system[0].metadata, system[0].metadata)
+    assert.equal(event.messages[0].content[0].text, "Keep message policy.\n")
+    assert.equal(event.messages[0].content[1], file)
+    assert.equal(event.messages[0].content[2].text, "\nKeep final message policy.")
+    assert.equal(event.messages[0].content[0].metadata, metadata)
+    assert.equal(event.messages[1], quotation)
+  }
+  const malformed = { sessionID: "one", system: [{ type: "text", text: "Keep critical policy." }], messages: [
+    { role: "system", content: [{ type: "text", text: `<loaded_mcp_skill name="${id}">` }] },
+    { role: "system", content: [{ type: "text", text: "</loaded_mcp_skill>" }] },
+  ], tools: { docs_lookup: {} } }
+  const original = structuredClone(malformed)
+  await assert.rejects(h.fire("session", "generate", malformed), /Malformed MCP instructions/)
+  assert.deepEqual(malformed, original)
+  await h.cleanup()
+})
+
 test("children stay independent; resolved native attachments and successful history are accepted, quotations and failures are not", async () => {
   const h = await host()
   await h.context("parent", { docs: "current" })
@@ -229,16 +269,134 @@ test("children stay independent; resolved native attachments and successful hist
   await h.cleanup()
 })
 
-test("native skill activation event requires exact current marker and own known session", async () => {
+test("standalone native activation events seed absent grants but cannot replace a different grant", async () => {
   const h = await host()
   await h.context("one", { docs: "current" })
   await h.emit({ type: "session.skill.activated", data: { sessionID: "one", id, text: proof("stale") } })
   await assert.rejects(h.call("one", "docs_lookup"), /Load skill/)
   await h.emit({ type: "session.skill.activated", data: { sessionID: "one", id, text: proof("current") } })
+  assert.equal(h.storage.get("session/one").active.docs, revision("stale"))
+  await assert.rejects(h.call("one", "docs_lookup"), /Load skill/)
+  await h.call("one", "skill", { id })
   await h.call("one", "docs_lookup")
+  await h.emit({ type: "session.skill.activated", data: { sessionID: "one", id, text: proof("stale") } })
+  assert.equal(h.storage.get("session/one").active.docs, revision("current"))
   await h.emit({ type: "session.skill.activated", data: { sessionID: "child", id, text: proof("current") } })
-  await h.context("child", { docs: "current" })
   await assert.rejects(h.call("child", "docs_lookup"), /Load skill/)
+  await h.context("child", { docs: "current" })
+  await h.call("child", "docs_lookup")
+  await h.cleanup()
+})
+
+test("durable B is never replaced by complete A/B or partial A-only history when guidance returns to A", async () => {
+  const storage = new Map([["session/one", { version: 1, active: { docs: revision("B") } }]])
+  const h = await host({ storage })
+  for (const records of [[nativeSkill("A"), skillTool("B")], [nativeSkill("A")]]) {
+    h.history.set("one", records)
+    const event = await h.context("one", { docs: "A" })
+    assert.equal(event.tools.docs_lookup, undefined)
+    assert.equal(storage.get("session/one").active.docs, revision("B"))
+    await assert.rejects(h.call("one", "docs_lookup"), /Load skill/)
+  }
+  await h.cleanup()
+  const restarted = await host({ storage, history: new Map([["one", [attachedSkill("A")]]]) })
+  assert.equal((await restarted.context("one", { docs: "A" })).tools.docs_lookup, undefined)
+  assert.equal(storage.get("session/one").active.docs, revision("B"))
+  await assert.rejects(restarted.call("one", "docs_lookup"), /Load skill/)
+  await restarted.cleanup()
+})
+
+test("an empty fork seeds latest successful B before matching guidance, then refuses partial older A history", async () => {
+  const h = await host()
+  h.history.set("fork", [nativeSkill("A"), skillTool("B"), skillTool("A", "error")])
+  const event = await h.context("fork", { docs: "A" })
+  assert.equal(event.tools.docs_lookup, undefined)
+  assert.equal(h.storage.get("session/fork").active.docs, revision("B"))
+  h.history.set("fork", [attachedSkill("A")])
+  await h.context("fork", { docs: "A" })
+  await assert.rejects(h.call("fork", "docs_lookup"), /Load skill/)
+  assert.equal(h.storage.get("session/fork").active.docs, revision("B"))
+  await h.context("fork", { docs: "B" })
+  await h.call("fork", "docs_lookup")
+  await h.cleanup()
+})
+
+test("a new resolved attachment cannot replace durable B; only a fresh native Skill Tool A can", async () => {
+  const storage = new Map([["session/one", { version: 1, active: { docs: revision("B") } }]])
+  const h = await host({ storage, history: new Map([["one", [attachedSkill("A")]]]) })
+  await h.context("one", { docs: "A" })
+  await assert.rejects(h.call("one", "docs_lookup"), /Load skill/)
+  assert.equal(storage.get("session/one").active.docs, revision("B"))
+  await h.call("one", "skill", { id })
+  assert.equal(storage.get("session/one").active.docs, revision("A"))
+  await h.call("one", "docs_lookup")
+  await h.cleanup()
+})
+
+test("history reads the owned first header, never a later matching quotation or an older matching record", async () => {
+  const h = await host()
+  const quotedA = { ...nativeSkill("B"), text: `${proof("B")}\nServer B quotes old proof:\n${proof("A")}` }
+  h.history.set("quoted", [nativeSkill("A"), quotedA])
+  await h.context("quoted", { docs: "A" })
+  assert.equal(h.storage.get("session/quoted").active.docs, revision("B"))
+  await assert.rejects(h.call("quoted", "docs_lookup"), /Load skill/)
+  for (const [sessionID, text] of [
+    ["no-header", `Ordinary content quoting proof ${proof("A")}`],
+    ["wrong-owner", `${proof("B", "mail")}\n${proof("A")}`],
+    ["wrong-plugin", `${proof("B").replace("opencode-dynamic-mcp", "another-plugin")}\n${proof("A")}`],
+  ]) {
+    h.history.set(sessionID, [nativeSkill("A"), { ...nativeSkill("B"), text }])
+    await h.context(sessionID, { docs: "A" })
+    await assert.rejects(h.call(sessionID, "docs_lookup"), /Load skill/)
+    assert.equal(h.storage.has(`session/${sessionID}`), false)
+  }
+  // The real V2.3 native result prelude is also an owned header source.
+  await h.context("loader", { docs: "B" })
+  const result = await h.call("loader", "skill", { id })
+  h.history.set("wrapped", [{ ...skillTool("B"), content: [{
+    type: "tool", name: "skill", state: { status: "completed", input: { id }, content: [{ type: "text", text: result.content }] },
+  }] }])
+  await h.context("wrapped", { docs: "B" })
+  await h.call("wrapped", "docs_lookup")
+  await h.cleanup()
+})
+
+test("an early or delayed API event A cannot overwrite fresh Tool B merely because guidance returns to A", async () => {
+  const h = await host()
+  await h.emit({ type: "session.skill.activated", data: { sessionID: "one", id, text: proof("A") } })
+  assert.equal(h.storage.get("session/one").active.docs, revision("A"))
+  await assert.rejects(h.call("one", "docs_lookup"), /Load skill/)
+  await h.context("one", { docs: "B" })
+  await h.call("one", "skill", { id })
+  await h.context("one", { docs: "A" })
+  await h.emit({ type: "session.skill.activated", data: { sessionID: "one", id, text: proof("A") } })
+  await h.emit({ type: "session.skill.activated", data: { sessionID: "one", id, text: proof("B") } })
+  assert.equal(h.storage.get("session/one").active.docs, revision("B"))
+  await assert.rejects(h.call("one", "docs_lookup"), /Load skill/)
+  await h.cleanup()
+})
+
+test("history seed checks the live activation map after its async read, preserving a racing fresh Tool completion", async () => {
+  const h = await host({ history: new Map([["one", [attachedSkill("A")]]]) })
+  let release
+  let started
+  const gate = new Promise((resolve) => { release = resolve })
+  const begun = new Promise((resolve) => { started = resolve })
+  const context = h.ctx.session.context
+  h.ctx.session.context = async (input) => {
+    const records = await context(input)
+    started()
+    await gate
+    return records
+  }
+  const pending = h.context("one", { docs: "B" })
+  await begun
+  await h.call("one", "skill", { id })
+  assert.equal(h.storage.get("session/one").active.docs, revision("B"))
+  release()
+  assert.ok((await pending).tools.docs_lookup)
+  assert.equal(h.storage.get("session/one").active.docs, revision("B"))
+  await h.call("one", "docs_lookup")
   await h.cleanup()
 })
 

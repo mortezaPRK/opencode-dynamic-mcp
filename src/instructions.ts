@@ -210,9 +210,13 @@ export function reconstructInstructions(
           if (!line.endsWith(".")) { failure = true; continue }
           const payload = line.slice(removedPrefix.length, -1)
           if (!payload.trim()) { failure = true; continue }
-          const names = (payload.startsWith(" ") ? payload.slice(1) : payload).split(", ")
-          // The renderer doesn't escape names. Delimiters in eligible names are ambiguous.
-          if ([...eligible].some((name) => name.includes(", ")) || names.some((name) => !eligible.has(name))) {
+          const list = payload.startsWith(" ") ? payload.slice(1) : payload
+          const names = list.split(", ")
+          // Only comma-containing names occurring at whole-token boundaries in this
+          // removal list are ambiguous; unrelated historical names do not block removal.
+          const boundedList = `, ${list}, `
+          if ([...eligible].some((name) => name.includes(", ") && boundedList.includes(`, ${name}, `))
+            || names.some((name) => !eligible.has(name))) {
             failure = true
             continue
           }

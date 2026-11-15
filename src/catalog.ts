@@ -39,7 +39,7 @@ export const catalogSignature = (tools: readonly CatalogTool[]) =>
   revision(JSON.stringify(tools.map((tool) => [tool.id, toolSignature(tool)] as const).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)))
 
 export const nativeRouting = (name: string, server: ManagedServer) =>
-  `Use native tools for ${name}, not execute. Tool IDs: ${server.tools.map((tool) => tool.id).join(", ")}.\nThe native routing above supersedes any injected Code Mode routing below.`
+  `Use native tools for ${name}, not execute. Tool IDs: ${server.tools.map((tool) => tool.id).sort().join(", ")}.\nThe native routing above supersedes any injected Code Mode routing below.`
 
 export function generatedSkill(name: string, server: ManagedServer) {
   const guidance = server.guidance

@@ -1,6 +1,7 @@
 import type { SessionRequest } from "@opencode/plugin/promise/session"
 import { parseInstructions, reconstructInstructions } from "./instructions.ts"
 import { serverNamespace } from "./core.ts"
+import { joinTextParts, projectTextRanges, stripTextParts, type Part } from "./request-text.ts"
 
 const routingConflict = (detail: string): never => {
   throw new Error(`MCP Code Mode routing conflict (${detail}). Remove the conflicting routing override and start a fresh session; retrying this session cannot clear its catalog baseline.`)
@@ -46,23 +47,22 @@ export function text(value: unknown): string {
 }
 
 /** Remove our prior system-only reinjections before adding current guidance. */
-function stripLoaded(value: string): string {
+function stripLoadedParts<T extends Part>(parts: readonly T[]): T[] {
+  const value = joinTextParts(parts)
   let start: number | undefined
-  let through = 0
-  let result = ""
+  const ranges: { start: number; end: number }[] = []
   for (const tag of value.matchAll(/<\/?loaded_mcp_skill(?=[\s/>]|$)/g)) {
     const end = value.indexOf(">", tag.index) + 1
     const raw = value.slice(tag.index, end)
     if (/^<loaded_mcp_skill name="mcp-[a-z0-9-]+-[a-f0-9]{8}">$/.test(raw) && start === undefined) {
-      result += value.slice(through, tag.index)
       start = tag.index
     } else if (raw === "</loaded_mcp_skill>" && start !== undefined) {
-      through = end
+      ranges.push({ start, end })
       start = undefined
     } else throw new Error("Malformed MCP instructions; refusing to dispatch this request.")
   }
   if (start !== undefined) throw new Error("Malformed MCP instructions; refusing to dispatch this request.")
-  return result + value.slice(through)
+  return projectTextRanges(parts, ranges)
 }
 
 /** Recognition is broader than authorization. Validate all policy edits atomically. */
@@ -74,7 +74,7 @@ export function prepareInstructions(event: SessionRequest, names: ReadonlySet<st
   // Fold the epoch-filtered model-visible text in order; the renderer grammar
   // (not a user/assistant quotation or metadata flag) identifies MCP updates.
   const updates = event.messages.filter((message) => message.role === "system")
-    .map((message) => text(message.content))
+    .map((message) => joinTextParts(message.content))
   const parse = (value: string) => {
     const parsed = parseInstructions(value, recognized)
     if (parsed.status === "malformed") throw new Error("Malformed MCP instructions; refusing to dispatch this request.")
@@ -107,10 +107,10 @@ export function prepareInstructions(event: SessionRequest, names: ReadonlySet<st
   }
   for (const update of updates) discover(update, true)
   const snapshot = reconstructInstructions(inventories.length === 1 ? inventories[0] : undefined, updates, recognized)
-  const system = event.system.map((part) => ({ ...part, text: stripLoaded(parse(part.text).stripped) }))
+  const system = stripLoadedParts(stripTextParts(event.system, recognized))
   const messages = event.messages.map((message) => message.role !== "system" ? message : {
     ...message,
-    content: message.content.map((part) => part.type !== "text" ? part : { ...part, text: stripLoaded(parse(part.text).stripped) }),
+    content: stripLoadedParts(stripTextParts(message.content, recognized)),
   })
   const catalogs = inventories.flatMap((inventory) => Array.isArray(inventory)
     ? inventory.filter((entry) => field(entry, "key") === "core/codemode") : [])
@@ -118,8 +118,8 @@ export function prepareInstructions(event: SessionRequest, names: ReadonlySet<st
     routingConflict("unsupported core/codemode evidence")
   assertNativeCatalog([
     ...catalogs.map((entry) => text(field(entry, "text"))),
-    ...system.map((part) => part.text),
-    ...messages.filter((message) => message.role === "system").map((message) => text(message.content)),
+    joinTextParts(system),
+    ...messages.filter((message) => message.role === "system").map((message) => joinTextParts(message.content)),
   ], recognized)
   return { snapshot, recognized, system, messages }
 }

@@ -247,3 +247,25 @@ test("unsupported blocks invalidate active groups even after a valid payload", (
     assert.equal(parseInstructions(ended, eligible).stripped, `${heading}\n\nUnrelated source:\n${unsupported}`)
   }
 })
+
+test("historical comma-containing names only make matching removal payloads ambiguous", () => {
+  const names = ["docs", "other", "a, b", "a", "b", "bc", "xa", "by"]
+  const baseline = [{ key: "core/mcp-guidance", text: wrapper(names.map((name) => server(name, name)).join("")) }]
+  const remove = (list) => reconstructInstructions(baseline, [
+    `Instructions for the following MCP servers are no longer available: ${list}.`,
+  ], new Set(names))
+  const unrelated = remove("docs")
+  assert.equal(unrelated.status, "known")
+  assert.equal(unrelated.servers.has("docs"), false)
+  assert.equal(unrelated.servers.get("a, b"), "a, b")
+  for (const list of ["a, b", "docs, a, b", "a, b, other", "docs, a, b, other"]) {
+    assert.equal(remove(list).status, "unknown", list)
+  }
+  // A prefix or substring is not a whole-token match for the historical `a, b`.
+  for (const list of ["a, bc", "xa, b", "a, by", "docs, xa, b, other"]) {
+    const result = remove(list)
+    assert.equal(result.status, "known", list)
+    for (const name of list.split(", ")) assert.equal(result.servers.has(name), false, name)
+    assert.equal(result.servers.get("a, b"), "a, b")
+  }
+})

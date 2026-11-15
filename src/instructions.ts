@@ -26,12 +26,13 @@ const openingPattern = /^<(mcp_instructions|server)((?:\s+[A-Za-z_:][\w:.-]*\s*=
 const attributePattern = /([A-Za-z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g
 
 /** Capture and strip with one grammar. Bare blocks require exact eligible server names.
+ * Standalone bare blocks are supported; in messages with MCP source boundaries, only
+ * bare blocks inside an added/changed group are captured. Unrelated sources stay intact.
  * A recognized malformed wrapper invalidates the entire input; `stripped` is empty so
  * a caller cannot accidentally forward partially parsed instructions. Do not use on user text.
  */
 export function parseInstructions(text: string, eligibleServers: ReadonlySet<string>): ParsedInstructions {
   const blocks: Block[] = []
-  const entries: ServerInstructions[] = []
   let wrapper: { start: number; through: number; entries: ServerInstructions[] } | undefined
   let server: { start: number; bodyStart: number; name: string; eligible: boolean } | undefined
   const malformed = (): ParsedInstructions => ({ status: "malformed", stripped: "" })
@@ -56,7 +57,6 @@ export function parseInstructions(text: string, eligibleServers: ReadonlySet<str
         if (!server) return malformed()
         const entry = { name: server.name, body: text.slice(server.bodyStart, start) }
         if (server.eligible) {
-          entries.push(entry)
           if (wrapper) wrapper.entries.push(entry)
         }
         if (wrapper) wrapper.through = end
@@ -88,15 +88,48 @@ export function parseInstructions(text: string, eligibleServers: ReadonlySet<str
     }
   }
   if (wrapper || server) return malformed()
+  // Use the same top-level source grammar as reconstruction; never inspect block bodies.
+  let through = 0
+  const gaps = blocks.map((block) => {
+    const lines = sourceLines(text.slice(through, block.start))
+    through = block.end
+    return lines
+  })
+  gaps.push(sourceLines(text.slice(through)))
+  // Decide message scope before capturing preceding bare blocks, using gaps only.
+  // Headings quoted inside opaque server bodies must not disable standalone capture.
+  let scoped = blocks.some((block) => block.kind === "wrapper")
+    || gaps.some((lines) => lines.some((line) => line.kind !== "blank" && line.kind !== "unrelated"))
+  let group: "delta" | "replacement" | undefined
+  const recognized = blocks.map((block, index): Block => {
+    for (const line of gaps[index]) {
+      if (line.kind === "blank") continue
+      if (line.kind === "delta" || line.kind === "replacement") {
+        scoped = true
+        group = line.kind
+      } else if (scoped || line.kind !== "unrelated") {
+        scoped = true
+        group = undefined
+      }
+    }
+    if (block.kind === "wrapper") {
+      scoped = true
+      group = undefined
+      return block
+    }
+    if (block.strip && (!scoped || group === "delta")) return block
+    if (scoped) group = undefined
+    return { ...block, entries: [], strip: false }
+  })
   let stripped = ""
   let offset = 0
-  for (const block of blocks) {
+  for (const block of recognized) {
     if (!block.strip) continue
     stripped += text.slice(offset, block.start)
     offset = block.end
   }
   stripped += text.slice(offset)
-  return { status: "known", entries, blocks, stripped }
+  return { status: "known", entries: recognized.flatMap((block) => block.entries), blocks: recognized, stripped }
 }
 
 export type InstructionSnapshot =
@@ -108,7 +141,18 @@ const added = "New MCP server instructions are available in addition to those pr
 const changed = "The following MCP server instructions have changed. Each entry replaces the previously listed server with the same name:"
 const replaced = "The available MCP server instructions have changed. This list supersedes the previous one."
 const removedAll = "MCP server instructions are no longer available."
-const removedPrefix = "Instructions for the following MCP servers are no longer available: "
+const removedPrefix = "Instructions for the following MCP servers are no longer available:"
+
+/** Shared source boundaries for capture/removal and folding; bodies are skipped by callers. */
+function sourceLines(part: string) {
+  return part.split(/\r?\n/).map((raw) => {
+    const text = raw.trim()
+    const kind = !text ? "blank" : text === added || text === changed ? "delta"
+      : text === replaced ? "replacement" : text === removedAll ? "removedAll"
+      : text.startsWith(removedPrefix) ? "removed" : "unrelated"
+    return { text, kind } as const
+  })
+}
 
 /** Fold the epoch inventory, then system-message text in model-visible chronological order.
  * Pass metadata.experimental.instructions (not system.text) as `inventory`. A valid
@@ -141,6 +185,7 @@ export function reconstructInstructions(
   for (const text of updates) {
     const parsed = parseInstructions(text, eligible)
     if (parsed.status !== "known") return unknown("malformed MCP update")
+    if (parsed.blocks.filter((block) => block.kind === "wrapper").length > 1) return unknown("multiple MCP snapshots in one update")
     let offset = 0
     let group: "delta" | "replacement" | undefined
     let needsPayload = false
@@ -153,17 +198,19 @@ export function reconstructInstructions(
       needsPayload = false
     }
     const notices = (part: string) => {
-      for (const line of part.split(/\r?\n/).map((line) => line.trim())) {
-        if (!line) continue
-        if (line === added || line === changed || line === replaced) {
+      for (const { text: line, kind } of sourceLines(part)) {
+        if (kind === "blank") continue
+        if (kind === "delta" || kind === "replacement") {
           endGroup()
-          group = line === replaced ? "replacement" : "delta"
+          group = kind
           needsPayload = true
-        } else if (line === removedAll) { endGroup(); servers.clear() }
-        else if (line.startsWith(removedPrefix)) {
+        } else if (kind === "removedAll") { endGroup(); servers.clear() }
+        else if (kind === "removed") {
           endGroup()
           if (!line.endsWith(".")) { failure = true; continue }
-          const names = line.slice(removedPrefix.length, -1).split(", ")
+          const payload = line.slice(removedPrefix.length, -1)
+          if (!payload.trim()) { failure = true; continue }
+          const names = (payload.startsWith(" ") ? payload.slice(1) : payload).split(", ")
           // The renderer doesn't escape names. Delimiters in eligible names are ambiguous.
           if ([...eligible].some((name) => name.includes(", ")) || names.some((name) => !eligible.has(name))) {
             failure = true
@@ -179,7 +226,10 @@ export function reconstructInstructions(
         if (group === "delta") failure = true
         needsPayload = false
         servers.clear()
-      } else if (group === "replacement" || !block.entries.length) endGroup()
+      } else if (group === "replacement" || !block.entries.length) {
+        if (group) failure = true
+        endGroup()
+      }
       if (block.kind === "wrapper" || group === "delta") {
         needsPayload = false
         for (const entry of block.entries) {

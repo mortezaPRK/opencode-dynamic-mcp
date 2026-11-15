@@ -547,6 +547,52 @@ test("observed structural catalog changes revoke old executors, including schema
   await h.cleanup()
 })
 
+test("later metadata overlays preserve advertised guards while actual producer schema A-B-A still revokes them", async () => {
+  const h = await host()
+  const original = h.tools[0]
+  const overlay = await h.ctx.tool.transform((editor) => {
+    editor.update("docs_lookup", (draft) => {
+      draft.description = "Overlay display description"
+      draft.input = { type: "object", properties: { query: { type: "string" } }, required: ["query"] }
+      draft.options = { ...draft.options, pinned: true, futureHostOption: { display: true } }
+    })
+  })
+  const advertised = (await h.snapshot()).native.get("docs_lookup")
+  assert.equal(advertised.description, "Overlay display description")
+  assert.deepEqual(advertised.input.required, ["query"])
+  assert.equal(advertised.options.pinned, true)
+  await h.context("one", { docs: "current" })
+  await h.call("one", "skill", { id })
+  assert.match((await h.skill(id)).description, /Overlay display description/)
+  assert.equal((await advertised.execute({ query: "docs" }, { sessionID: "one" })).content, "docs executed")
+  for (let i = 0; i < 3; i++) {
+    await h.ctx.tool.reload()
+    const next = (await h.snapshot()).native.get("docs_lookup")
+    assert.notEqual(next.execute, advertised.execute)
+    await h.context("one", { docs: "current" })
+    await next.execute({ query: "docs" }, { sessionID: "one" })
+    await advertised.execute({ query: "docs" }, { sessionID: "one" })
+    assert.match((await h.skill(id)).description, /Overlay display description/)
+  }
+  // The final schema/description remain identical: the overlay must not mask a
+  // changed MCP producer definition from execution-generation revocation.
+  h.tools[0] = { ...original, input: { type: "object", properties: { amount: { type: "number" } } } }
+  await h.refresh()
+  await assert.rejects(advertised.execute({ query: "docs" }, { sessionID: "one" }), /Load skill/)
+  await h.context("one", { docs: "current" })
+  const changed = (await h.snapshot()).native.get("docs_lookup")
+  assert.deepEqual(changed.input, advertised.input)
+  await changed.execute({ query: "docs" }, { sessionID: "one" })
+  h.tools[0] = original
+  await h.refresh()
+  await h.context("one", { docs: "current" })
+  await (await h.snapshot()).native.get("docs_lookup").execute({ query: "docs" }, { sessionID: "one" })
+  await assert.rejects(advertised.execute({ query: "docs" }, { sessionID: "one" }), /Load skill/)
+  await assert.rejects(changed.execute({ query: "docs" }, { sessionID: "one" }), /Load skill/)
+  await overlay.dispose()
+  await h.cleanup()
+})
+
 test("runtime connected overrides persisted disabled:true and still receives closed native guards", async () => {
   const h = await host({ servers: [{ name: "docs", config: { disabled: true }, status: { status: "disabled" } }] })
   assert.equal(await h.skill(id), undefined)
@@ -615,7 +661,7 @@ test("late skill collisions abort refresh, close existing grants, and dispose re
   h.skills.push({ id, content: "unrelated native skill" })
   await h.ctx.skill.reload()
   await assert.rejects(h.context(), /Skill collision/)
-  await assert.rejects(h.call("one", "docs_lookup"), /Load skill/)
+  await assert.rejects(h.call("one", "docs_lookup"), /Skill collision/)
   await h.cleanup()
   assert.equal((await h.ctx.skill.list()).data[0].content, "unrelated native skill")
   assert.equal(h.subscribers.size, 0)
@@ -629,7 +675,7 @@ test("a later transform cannot silently overwrite a final generated skill ID", a
     editor.update(id, (draft) => { draft.content = "conflicting skill content" })
   })
   await assert.rejects(h.context(), /Skill collision/)
-  await assert.rejects(h.call("one", "docs_lookup"), /Load skill/)
+  await assert.rejects(h.call("one", "docs_lookup"), /Skill collision/)
   await collision.dispose()
   await h.cleanup()
 })
@@ -658,7 +704,7 @@ test("late namespace collisions revoke existing authority before rejecting refre
   h.config.push(...["a.b", "a b"].map((name) => ({ name, config: {}, status: { status: "connected" } })))
   await h.ctx.mcp.reload()
   await assert.rejects(h.context(), /namespace collision/)
-  await assert.rejects(snapshot.execute({}, { sessionID: "one" }), /Load skill/)
+  await assert.rejects(snapshot.execute({}, { sessionID: "one" }), /namespace collision/)
   await h.cleanup()
 })
 

@@ -7,6 +7,11 @@ import { host, mcpText, tool } from "./host.js"
 const id = skillId("docs")
 const proof = (body, name = "docs") => `[opencode-dynamic-mcp-revision:${skillId(name)}:${revision(body)}]`
 const before = (h, sessionID, name, input = {}) => h.fire("tool", "execute.before", { sessionID, tool: name, input })
+const deferred = () => {
+  let resolve
+  const promise = new Promise((done) => { resolve = done })
+  return { promise, resolve }
+}
 
 test("public entrypoint uses the new identity and starts with a non-activating pending skill", async () => {
   const h = await host()
@@ -240,14 +245,15 @@ test("namespace and final generated skill IDs are checked for collisions", async
   await assert.rejects(host({ skills: [{ id, content: "existing skill" }] }), /Skill collision/)
 })
 
-test("only runtime-connected servers receive generated skills and native tool transforms", async () => {
+test("only runtime-connected servers receive skills, but all configured tool producers use native routing", async () => {
   const h = await host({ servers: [
     "docs",
-    { name: "off", status: { status: "disabled" }, config: { disabled: true } },
+    { name: "off", status: { status: "disabled" }, config: { disabled: true, codemode: true } },
     { name: "pending", status: { status: "pending" }, config: {} },
   ], tools: [tool("docs"), tool("off"), tool("pending")] })
   assert.deepEqual((await h.ctx.skill.list()).data.map((skill) => skill.id), [id])
-  assert.deepEqual((await h.ctx.tool.list()).map((tool) => tool.options.codemode), [false])
+  assert.deepEqual((await h.ctx.tool.list()).filter((tool) => tool.id !== "skill").map((tool) => tool.options.codemode), [false])
+  assert.deepEqual((await h.ctx.mcp.list()).data.map((server) => server.config.codemode), [false, false, false])
 })
 
 test("bare instructions for disabled and pending configured servers are suppressed without authorization", async () => {
@@ -354,4 +360,246 @@ test("malformed markup aborts atomically, preserves critical policy, and revokes
     await assert.rejects(h.call("one", "docs_lookup"), /Load skill/)
     await assert.rejects(h.call("one", "skill", { id }), /initializing/)
   }
+})
+
+test("pending connections become guarded skills at context refresh, including captured native executors", async () => {
+  const pending = { name: "docs", status: { status: "pending" }, config: { type: "remote", url: "https://example.test", codemode: true } }
+  const h = await host({ servers: [pending] })
+  assert.equal(await h.skill(id), undefined)
+  // The real MCP producer contributes no executors while disconnected.
+  assert.equal((await h.ctx.tool.list()).find((tool) => tool.id === "docs_lookup"), undefined)
+  await h.setServers([{ ...pending, status: { status: "connected" } }])
+  const closed = await h.context()
+  const snapshot = (await h.ctx.tool.list()).find((tool) => tool.id === "docs_lookup")
+  assert.equal(snapshot.options.codemode, false)
+  await assert.rejects(snapshot.execute({}, { sessionID: "one" }), /Load skill/)
+  assert.equal(closed.tools.docs_lookup, undefined)
+  assert.ok((await h.skill(id)).content.endsWith("private guidance"))
+  await h.call("one", "skill", { id })
+  assert.equal((await snapshot.execute({}, { sessionID: "one" })).content, "docs executed")
+  await assert.rejects(snapshot.execute({}, { sessionID: "two" }), /Load skill/)
+})
+
+test("newly configured connections and later tool producers are guarded before the next ordinary request", async () => {
+  const h = await host()
+  await h.context()
+  await h.call("one", "skill", { id })
+  await h.setServers(["docs", "mail"])
+  // MCP's one registered producer replays updated discovery data; it does not
+  // append a routing override after the plugin's native producer policy.
+  await h.setTools([tool("docs"), tool("mail")])
+  const event = await h.context("one", { docs: "private guidance", mail: "mail guidance" })
+  assert.ok(event.tools.docs_lookup)
+  assert.equal(event.tools.mail_lookup, undefined)
+  const snapshot = (await h.ctx.tool.list()).find((tool) => tool.id === "mail_lookup")
+  assert.equal(snapshot.options.codemode, false)
+  assert.ok((await h.skill(skillId("mail"))).content.endsWith("mail guidance"))
+  await assert.rejects(snapshot.execute({}, { sessionID: "one" }), /Load skill/)
+  await h.call("one", "skill", { id: skillId("mail") })
+  assert.equal((await snapshot.execute({}, { sessionID: "one" })).content, "mail executed")
+})
+
+test("runtime connected status overrides persisted disabled configuration without bypassing activation", async () => {
+  const h = await host({ servers: [{ name: "docs", status: { status: "connected" }, config: { disabled: true } }] })
+  assert.ok(await h.skill(id))
+  assert.equal((await h.ctx.mcp.list()).data[0].config.disabled, true)
+  assert.equal((await h.ctx.mcp.list()).data[0].config.codemode, false)
+  await h.context()
+  await assert.rejects(h.call("one", "docs_lookup"), /Load skill/)
+  await h.call("one", "skill", { id })
+  await h.call("one", "docs_lookup")
+})
+
+test("observed disconnect and removal revoke eligibility even for captured executors and later reconnection", async () => {
+  const h = await host()
+  await h.context()
+  await h.call("one", "skill", { id })
+  const snapshot = (await h.ctx.tool.list())[0]
+  await h.setServers([{ name: "docs", status: { status: "pending" }, config: {} }])
+  await assert.rejects(snapshot.execute({}, { sessionID: "one" }), /Load skill/)
+  await h.setServers(["docs"])
+  await assert.rejects(snapshot.execute({}, { sessionID: "one" }), /Load skill/)
+  await h.context()
+  const reconnected = (await h.ctx.tool.list()).find((tool) => tool.id === "docs_lookup")
+  await reconnected.execute({}, { sessionID: "one" })
+  await assert.rejects(snapshot.execute({}, { sessionID: "one" }), /Load skill/)
+  await h.setServers([])
+  await assert.rejects(snapshot.execute({}, { sessionID: "one" }), /Load skill/)
+  const event = await h.context()
+  assert.equal(event.tools.docs_lookup, undefined)
+  assert.equal(await h.skill(id), undefined)
+})
+
+test("raw resource helper executors share scope guards and preserve original options, inputs and permissions", async () => {
+  let calls = 0
+  const input = { server: "docs", uri: "resource:test" }
+  const context = { sessionID: "one", signal: new AbortController().signal }
+  const helpers = ["list_mcp_resources", "read_mcp_resource"].map((name) => ({
+    ...tool("opencode", name, { permission: "resources", pinned: true }),
+    execute: async (received, invocation) => {
+      calls++
+      assert.equal(received, input)
+      assert.equal(invocation, context)
+      return { content: "host permission checked" }
+    },
+  }))
+  const h = await host({ tools: [tool("docs"), ...helpers] })
+  const snapshots = (await h.ctx.tool.list()).filter((tool) => tool.id.startsWith("opencode_"))
+  for (const helper of snapshots) {
+    assert.deepEqual(helper.options, helpers.find((original) => original.id === helper.id).options)
+    await assert.rejects(helper.execute(input, context), /Load skill/)
+    await assert.rejects(helper.execute({}, context), /Load skill/)
+  }
+  assert.equal(calls, 0)
+  await h.context()
+  await h.call("one", "skill", { id })
+  for (const helper of snapshots) assert.equal((await helper.execute(input, context)).content, "host permission checked")
+  assert.equal(calls, 2)
+  await h.setServers(["docs", "mail"])
+  for (const helper of snapshots) {
+    await assert.rejects(helper.execute({}, context), /Load skill/)
+    await assert.rejects(helper.execute({ server: "mail" }, context), /Load skill/)
+    await helper.execute(input, context)
+  }
+  assert.equal(calls, 4)
+  await h.setServers([{ name: "docs", status: { status: "pending" }, config: {} }])
+  await assert.rejects(snapshots[0].execute(input, context), /Load skill/)
+  assert.equal(calls, 4)
+})
+
+test("resource executor guards do not turn native permission failures into successful results", async () => {
+  const helper = { ...tool("opencode", "read_mcp_resource"), execute: async () => { throw new Error("host permission denied") } }
+  const h = await host({ tools: [tool("docs"), helper] })
+  await h.context()
+  await h.call("one", "skill", { id })
+  const snapshot = (await h.ctx.tool.list()).find((tool) => tool.id === helper.id)
+  await assert.rejects(snapshot.execute({ server: "docs" }, { sessionID: "one" }), /host permission denied/)
+})
+
+test("final tool catalog changes refresh cached skill content and descriptions without instruction changes", async () => {
+  const h = await host()
+  await h.context()
+  await h.call("one", "skill", { id })
+  const cached = await h.skill(id)
+  let reloads = 0
+  const reload = h.ctx.skill.reload
+  h.ctx.skill.reload = async () => { reloads++; await reload() }
+  await h.ctx.tool.transform((editor) => {
+    editor.update("docs_lookup", (draft) => { draft.description = "Search the final catalog" })
+    editor.add(tool("docs", "write", { codemode: false }))
+  })
+  await h.context()
+  const changed = await h.skill(id)
+  assert.notEqual(changed, cached)
+  assert.match(changed.content, /docs_write/)
+  assert.match(changed.description, /Search the final catalog/)
+  assert.ok(changed.content.endsWith("private guidance"))
+  assert.equal(reloads, 1)
+  // Promise API reads may return fresh executors: identity is not a catalog revision.
+  await h.setTools([{ ...tool("docs"), execute: async () => ({ content: "fresh executor" }) }])
+  await h.context()
+  assert.equal(reloads, 1)
+  await h.setTools([])
+  await h.context()
+  assert.equal(reloads, 2)
+  assert.doesNotMatch((await h.skill(id)).content, /docs_lookup/)
+})
+
+test("another session's catalog cannot return its guidance through an in-flight native skill load", async () => {
+  const entered = deferred()
+  const release = deferred()
+  const h = await host({ skillExecute: async (input, context, prepare) => {
+    entered.resolve()
+    await release.promise
+    return prepare(input)
+  } })
+  await h.context("one", { docs: "session A guidance" })
+  const pending = h.call("one", "skill", { id })
+  const rejected = assert.rejects(pending, /no longer matches.*fresh authoritative context update/)
+  await entered.promise
+  await h.context("two", { docs: "session B secret guidance" })
+  assert.ok((await h.skill(id)).content.endsWith("session B secret guidance"))
+  release.resolve()
+  await rejected
+  await assert.rejects(h.call("one", "docs_lookup"), /Load skill/)
+  await assert.rejects(h.call("two", "docs_lookup"), /Load skill/)
+  await h.context("one", { docs: "session A guidance" })
+  const result = await h.call("one", "skill", { id })
+  assert.match(result.content, /session A guidance/)
+  assert.doesNotMatch(result.content, /session B secret guidance/)
+  await h.call("one", "docs_lookup")
+})
+
+test("a prepared session A result still succeeds if only the shared catalog changes to session B", async () => {
+  const prepared = deferred()
+  const release = deferred()
+  const h = await host({ skillExecute: async (input, context, prepare) => {
+    const result = await prepare(input)
+    prepared.resolve()
+    await release.promise
+    return { ...result, content: [{ type: "text", text: result.content }] }
+  } })
+  await h.context("one", { docs: "session A guidance" })
+  const pending = h.call("one", "skill", { id })
+  await prepared.promise
+  await h.context("two", { docs: "session B secret guidance" })
+  release.resolve()
+  const result = await pending
+  assert.ok(result.content[0].text.includes(proof("session A guidance")))
+  assert.doesNotMatch(result.content[0].text, /session B secret guidance/)
+  await h.call("one", "docs_lookup")
+  await assert.rejects(h.call("two", "docs_lookup"), /Load skill/)
+})
+
+test("an in-flight skill result is rejected if its own session revision, eligibility or readiness changes", async () => {
+  for (const change of ["revision", "unknown", "permissions", "disconnect"]) {
+    const prepared = deferred()
+    const release = deferred()
+    const h = await host({ skillExecute: async (input, context, prepare) => {
+      const result = await prepare(input)
+      prepared.resolve()
+      await release.promise
+      return result
+    } })
+    await h.context("one", { docs: "first revision" })
+    const rejected = assert.rejects(h.call("one", "skill", { id }), /no longer matches.*fresh authoritative context update/)
+    await prepared.promise
+    if (change === "revision") await h.context("one", { docs: "next revision" })
+    if (change === "unknown") await h.context("one", {}, { system: [{ type: "text", text: "missing inventory" }] })
+    if (change === "permissions") await h.context("one", { docs: "first revision" }, { tools: {} })
+    if (change === "disconnect") await h.setServers([{ name: "docs", status: { status: "pending" }, config: {} }])
+    release.resolve()
+    await rejected
+    await assert.rejects(h.call("one", "docs_lookup"), /Load skill/)
+  }
+})
+
+test("skill wrapping preserves native permission denial and does not activate on failure", async () => {
+  const denied = new Error("native skill permission denied")
+  let attempts = 0
+  const h = await host({ skillExecute: async () => { attempts++; throw denied } })
+  await h.context()
+  await assert.rejects(h.call("one", "skill", { id }), (error) => error === denied)
+  assert.equal(attempts, 1)
+  await assert.rejects(h.call("one", "docs_lookup"), /Load skill/)
+})
+
+test("raw skill executors guard generated IDs without blocking unrelated native skills", async () => {
+  let attempts = 0
+  const input = { id: "unrelated" }
+  const context = { sessionID: "one" }
+  const h = await host({ skills: [{ id: "unrelated", name: "Unrelated", path: "skill://unrelated", content: "ordinary skill policy" }],
+    skillExecute: async (received, invocation, prepare) => {
+      attempts++
+      assert.equal(received, input)
+      assert.equal(invocation, context)
+      return prepare(received)
+    },
+  })
+  const skill = (await h.ctx.tool.list()).find((tool) => tool.id === "skill")
+  await assert.rejects(skill.execute({ id }, context), /initializing/)
+  assert.equal(attempts, 0)
+  assert.match((await skill.execute(input, context)).content, /ordinary skill policy/)
+  assert.equal(attempts, 1)
+  await assert.rejects(h.call("one", "docs_lookup"), /Load skill/)
 })

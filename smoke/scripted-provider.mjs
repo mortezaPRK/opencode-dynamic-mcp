@@ -35,9 +35,12 @@ export function scriptedProvider(root) {
       let finish
       if (step === 1) {
         assert.equal(typeof stub.skillID, "string")
-        assert.ok(!catalog.includes(secret), "closed provider payload must not contain MCP instructions")
+        // This fresh request has a fixed prompt, so neither sentinel is legitimate
+        // anywhere in the serialized body, including user/developer messages.
+        const payload = JSON.stringify(body)
+        assert.ok(!payload.includes(secret), "closed provider payload must not contain MCP instructions")
         assert.ok(!native.some((tool) => tool.function.name === "docs_ping"), "closed provider payload must not expose the fixture schema")
-        assert.ok(!JSON.stringify(tools).includes("SMOKE_PING_SCHEMA"), "closed schema must be absent, not merely renamed")
+        assert.ok(!payload.includes("SMOKE_PING_SCHEMA"), "closed schema must be absent, not merely renamed")
         assert.ok(native.some((tool) => tool.function.name === "skill"), "native skill tool must be available")
         assert.equal(calls, "0", "fixture must not execute before skill loading")
         delta = toolCall("smoke-skill", "skill", { id: stub.skillID })

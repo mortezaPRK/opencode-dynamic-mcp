@@ -14,13 +14,20 @@ function assertNativeCatalog(sources: readonly string[], names: ReadonlySet<stri
   const namespaces = new Map([...names].map((name) => {
     const namespace = serverNamespace(name)
     const escaped = namespace.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-    return [namespace, new RegExp(`\\btools\\s*(?:\\.\\s*${escaped}(?![\\w$-])|\\[\\s*["']${escaped}["']\\s*\\])`)] as const
+    return [namespace, new RegExp(`^tools(?:\\.${escaped}(?![\\w$-])|\\[["']${escaped}["']\\])`)] as const
   }))
   for (const source of sources) for (const line of source.split(/\r?\n/)) {
-    const row = /^\s*-\s+([A-Za-z0-9_-]+)\s*\(/.exec(line)?.[1]
+    // namespaceLine() always includes a tool COUNT. The global search signature
+    // is '- search({...})', not a namespace; intro/searchNote prose also uses
+    // 'tools.ns.tool_name' as an example, not an actual tool listing.
+    const row = /^- ([A-Za-z0-9_-]+) \(\d+ tools?(?:, (?:none shown|\d+ shown))?\)(?: \/\/.*)?$/.exec(line)?.[1]
     if (row && namespaces.has(row)) routingConflict(`namespace ${row}`)
+    const listing = /^  - (tools(?:\.|\[).*)$/.exec(line)?.[1]
+    const removedPrefix = "The following tools are no longer available and must not be called: "
+    const removed = line.startsWith(removedPrefix) ? line.slice(removedPrefix.length).split(", ") : []
     for (const [namespace, expression] of namespaces) {
-      if (expression.test(line) || (line.trimStart().startsWith("The following tool namespaces are no longer available")
+      if ((listing !== undefined && expression.test(listing)) || removed.some((path) => expression.test(path))
+        || (line.startsWith("The following tool namespaces are no longer available")
         && line.includes(`\`${namespace}\``))) routingConflict(`namespace ${namespace}`)
     }
   }

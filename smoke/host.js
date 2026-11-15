@@ -8,9 +8,39 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { test } from "node:test"
+import { scriptedProvider } from "./scripted-provider.mjs"
 
 const repository = fileURLToPath(new URL("../", import.meta.url))
 const registry = "https://registry.npmjs.org"
+
+test("scripted provider guard rejects current catalog leaks, not unrelated namespaces or history", async () => {
+  const base = join(tmpdir(), "opencode")
+  await mkdir(base, { recursive: true })
+  const root = await mkdtemp(join(base, "dynamic-mcp-guard-"))
+  try {
+    await writeFile(join(root, "fixture.calls"), "0")
+    const probe = (system, history = [], description = "Load a skill") => {
+      const stub = scriptedProvider(root)
+      stub.skillID = "guard-skill"
+      return stub.respond(`${stub.origin}/v1/chat/completions`, { method: "POST", body: JSON.stringify({
+        model: "scripted", stream: true,
+        messages: [{ role: "system", content: system }, ...history],
+        tools: [{ type: "function", function: { name: "skill", description, parameters: { type: "object", properties: {} } } }],
+      }) })
+    }
+    for (const leak of ["- docs (1 tool, none shown)", 'tools["docs"].ping({})', "tools['docs'].ping({})", "tools.docs.ping({})", "namespace docs { function ping(): void }"]) {
+      await assert.rejects(probe(leak), /Code Mode catalog/)
+    }
+    await assert.rejects(probe("ordinary system", [], "Partial catalog:\n- docs (1 tool, none shown)"), /Code Mode catalog/)
+    await probe('- mail (1 tool, none shown)\ntools["mail"].ping({})\nnamespace mail {}')
+    await probe("ordinary system", [
+      { role: "assistant", content: '- docs (1 tool, none shown)\ntools["docs"].ping({})' },
+      { role: "tool", tool_call_id: "historical", content: "tools.docs.ping({})\nnamespace docs {}" },
+    ])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
 
 function run(command, args, { timeout = 60_000, onSpawn, ...options }) {
   return new Promise((resolve, reject) => {

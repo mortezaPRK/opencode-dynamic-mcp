@@ -6,8 +6,7 @@ instructions and tool schemas out of model context. Requires stable OpenCode V2
 
 ## Install
 
-Intended GitHub install command (pending end-to-end validation), using
-[OpenCode's plugin CLI](https://opencode.ai/docs/plugins):
+Install from GitHub using [OpenCode's plugin CLI](https://opencode.ai/docs/plugins):
 
 ```sh
 opencode plugin add github:mortezaPRK/opencode-dynamic-mcp

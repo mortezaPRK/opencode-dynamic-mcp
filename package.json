@@ -5,7 +5,10 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/index.ts"
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
   },
   "license": "MIT",
   "keywords": [
@@ -30,7 +33,11 @@
     "url": "https://github.com/mortezaPRK/opencode-dynamic-mcp/issues"
   },
   "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
+    "pretest": "npm run build",
     "test": "node --test",
+    "test:host": "node --test smoke/host.js",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {

@@ -23,11 +23,11 @@ const auxiliary = async (h, hook, sessionID = "one", body = "obsolete") => h.fir
   sessionID, system: [{ type: "text", text: `policy\n${mcpText({ docs: body })}` }],
   messages: [changed(body)], ...(hook === "title" ? {} : { tools: { docs_lookup: {}, local_lookup: {} } }),
 })
-const catalogEvent = (snapshot, catalog, hook = "context", messages = [], sessionID = "one") => ({
+const catalogEvent = (snapshot, catalog, hook = "context", messages = [], sessionID = "one", instructions = { docs: "current" }) => ({
   sessionID,
-  system: [{ type: "text", text: `Keep critical policy.\n${catalog}\n${mcpText({ docs: "current" })}`, metadata: {
+  system: [{ type: "text", text: `Keep critical policy.\n${catalog}\n${mcpText(instructions)}`, metadata: {
     experimental: { instructions: [
-      { key: "core/codemode", text: catalog }, { key: "core/mcp-guidance", text: mcpText({ docs: "current" }) },
+      { key: "core/codemode", text: catalog }, { key: "core/mcp-guidance", text: mcpText(instructions) },
     ] },
   } }], messages, ...(hook === "title" ? {} : { tools: snapshot.definitions }),
 })
@@ -377,10 +377,10 @@ test("MCP producer policy is native before snapshots, including pending and pers
   await h.cleanup()
 })
 
-test("all four hooks atomically reject full, none-shown, and unsupported recognized Code Mode baselines", async () => {
+test("all four hooks atomically reject counted MCP Code Mode baselines and unsupported inventory", async () => {
   const h = await host()
   for (const hook of ["context", "compaction", "generate", "title"]) {
-    for (const catalog of [catalogs.contaminated, catalogs.noneShown, "# Code Mode\n- docs (unsupported listing)"]) {
+    for (const catalog of [catalogs.contaminated, catalogs.noneShown, "# Code Mode\n- docs (17 tools, 2 shown) // description"]) {
       await h.context("one", { docs: "current" })
       await h.call("one", "skill", { id })
       const event = catalogEvent(await h.snapshot(), catalog, hook)
@@ -443,6 +443,56 @@ test("catalog quotations are not evidence; healthy closed MCP retains unrelated 
   assert.equal(selected.codeMode.has("local_lookup"), true)
   assert.match(event.system[0].text, /tools.local.lookup/)
   await h.cleanup()
+})
+
+test("managed ns/search names do not collide with partial-catalog or later searchNote instructional examples", async () => {
+  for (const name of ["ns", "search"]) {
+    const h = await host({ servers: [name], tools: [tool(name), tool("docs"), tool("local")] })
+    const selected = await h.snapshot()
+    assert.equal(selected.codeMode.has(`${name}_lookup`), false)
+    assert.ok(selected.codeMode.has("docs_lookup"))
+    assert.ok(selected.codeMode.has("local_lookup"))
+    for (const hook of ["context", "compaction", "generate", "title"]) {
+      const partial = catalogEvent(selected, catalogs.noneShown, hook, [], "one", { [name]: "current" })
+      await h.fire("session", hook, partial)
+      assert.match(partial.system[0].text, /await tools\.ns\.tool_name/)
+      assert.match(partial.system[0].text, /- search\(\{/)
+      if (partial.tools) {
+        assert.ok(partial.tools.execute)
+        assert.equal(partial.tools[`${name}_lookup`], undefined)
+      }
+      const messages = [{ role: "system", content: [{ type: "text", text: catalogs.searchNoteUpdate }] }]
+      const transition = catalogEvent(selected, catalogs.contaminated, hook, messages, "one", { [name]: "current" })
+      await h.fire("session", hook, transition)
+      assert.equal(transition.messages[0].content[0].text, catalogs.searchNoteUpdate)
+      if (transition.tools) {
+        assert.ok(transition.tools.execute)
+        assert.equal(transition.tools[`${name}_lookup`], undefined)
+      }
+    }
+    await h.cleanup()
+  }
+})
+
+test("actual ns/search namespace rows and historical listings still reject, including none-shown catalogs", async () => {
+  for (const name of ["ns", "search"]) {
+    const h = await host({ servers: [name], tools: [tool(name), tool("docs"), tool("local")] })
+    const selected = await h.snapshot()
+    for (const hook of ["context", "compaction", "generate", "title"]) {
+      for (const text of [catalogs.reservedShown, catalogs.reservedNoneShown]) {
+        const event = catalogEvent(selected, text, hook, [], "one", { [name]: "current" })
+        const original = structuredClone(event)
+        await assert.rejects(h.fire("session", hook, event), new RegExp(`routing conflict \\(namespace ${name}\\)`))
+        assert.deepEqual(event, original)
+      }
+      const listing = name === "ns" ? catalogs.nsChangedListing : catalogs.searchChangedListing
+      const messages = [catalogs.searchNoteUpdate, listing, catalogs.removedAll]
+        .map((text) => ({ role: "system", content: [{ type: "text", text }] }))
+      const history = catalogEvent(selected, catalogs.noneShown, hook, messages, "one", { [name]: "current" })
+      await assert.rejects(h.fire("session", hook, history), new RegExp(`routing conflict \\(namespace ${name}\\)`))
+    }
+    await h.cleanup()
+  }
 })
 
 test("routing recognition normalizes MCP names without matching unrelated namespace prefixes", async () => {

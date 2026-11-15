@@ -1,5 +1,30 @@
 import type { SessionRequest } from "@opencode/plugin/promise/session"
 import { parseInstructions, reconstructInstructions } from "./instructions.ts"
+import { serverNamespace } from "./core.ts"
+
+const routingConflict = (detail: string): never => {
+  throw new Error(`MCP Code Mode routing conflict (${detail}). Remove the conflicting routing override and start a fresh session; retrying this session cannot clear its catalog baseline.`)
+}
+
+/** V2.3 keeps EVERY Code Mode namespace row, including '(N tools, none shown)'.
+ * Reject, never rewrite/fold away, contaminated baselines or chronological history.
+ * The MCP producer policy owns healthy routing before the immutable snapshot exists.
+ */
+function assertNativeCatalog(sources: readonly string[], names: ReadonlySet<string>) {
+  const namespaces = new Map([...names].map((name) => {
+    const namespace = serverNamespace(name)
+    const escaped = namespace.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    return [namespace, new RegExp(`\\btools\\s*(?:\\.\\s*${escaped}(?![\\w$-])|\\[\\s*["']${escaped}["']\\s*\\])`)] as const
+  }))
+  for (const source of sources) for (const line of source.split(/\r?\n/)) {
+    const row = /^\s*-\s+([A-Za-z0-9_-]+)\s*\(/.exec(line)?.[1]
+    if (row && namespaces.has(row)) routingConflict(`namespace ${row}`)
+    for (const [namespace, expression] of namespaces) {
+      if (expression.test(line) || (line.trimStart().startsWith("The following tool namespaces are no longer available")
+        && line.includes(`\`${namespace}\``))) routingConflict(`namespace ${namespace}`)
+    }
+  }
+}
 
 export function field(value: unknown, key: string): unknown {
   return value !== null && typeof value === "object" && !Array.isArray(value)
@@ -80,5 +105,14 @@ export function prepareInstructions(event: SessionRequest, names: ReadonlySet<st
     ...message,
     content: message.content.map((part) => part.type !== "text" ? part : { ...part, text: stripLoaded(parse(part.text).stripped) }),
   })
+  const catalogs = inventories.flatMap((inventory) => Array.isArray(inventory)
+    ? inventory.filter((entry) => field(entry, "key") === "core/codemode") : [])
+  if (recognized.size && (catalogs.length > 1 || catalogs.some((entry) => typeof field(entry, "text") !== "string")))
+    routingConflict("unsupported core/codemode evidence")
+  assertNativeCatalog([
+    ...catalogs.map((entry) => text(field(entry, "text"))),
+    ...system.map((part) => part.text),
+    ...messages.filter((message) => message.role === "system").map((message) => text(message.content)),
+  ], recognized)
   return { snapshot, recognized, system, messages }
 }

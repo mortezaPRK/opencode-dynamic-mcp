@@ -1,5 +1,5 @@
 // Run explicitly with npm run test:host on clean Node 24 (node:sqlite required).
-// Registry access is needed for installation; host calls must stay offline.
+// Registry access is needed for installation; host fetches always throw before IO.
 // No generation: this does not verify provider payloads or model-driven lifecycle.
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"

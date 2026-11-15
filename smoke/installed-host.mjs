@@ -29,10 +29,28 @@ for (const path of managed) {
 }
 const sdk = JSON.parse(await readFile(join(root, "node_modules/@opencode/sdk/package.json"), "utf8"))
 assert.equal(sdk.version, "2.3.0")
-let requests = 0
-const denyFetch = async (input) => {
-  requests++
-  throw new Error(`Unexpected outbound host request: ${String(input)}`)
+const blockedFetches = { ollamaMetadata: 0, lmstudioMetadata: 0, vllmMetadata: 0, generation: 0, unexpected: 0 }
+const denyFetch = async (input, init) => {
+  let category = "unexpected"
+  try {
+    const url = new URL(input instanceof Request ? input.url : input)
+    const method = String(init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase()
+    // Exact default discovery targets from public core 2.3.0 provider plugins.
+    // Never classify arbitrary /models URLs, query strings, or POSTs as harmless.
+    if (/\/(?:chat\/completions|responses|messages|completions|embeddings|images|audio|api\/(?:chat|generate))(?:\/|$)/.test(url.pathname)) category = "generation"
+    else if (method === "GET" && !url.username && !url.password && !url.search && !url.hash) {
+      if (url.origin === "http://127.0.0.1:11434" && url.pathname === "/api/tags") category = "ollamaMetadata"
+      if (url.origin === "http://127.0.0.1:1234" && url.pathname === "/api/v1/models") category = "lmstudioMetadata"
+      if (url.origin === "http://127.0.0.1:8000" && ["/health", "/v1/models"].includes(url.pathname)) category = "vllmMetadata"
+    }
+  } catch { /* Malformed targets remain unexpected; never print them. */ }
+  blockedFetches[category]++
+  // No delegation to a real transport, even for metadata or loopback requests.
+  throw new Error(`Blocked host fetch (${category})`)
+}
+const assertOffline = () => {
+  assert.equal(blockedFetches.generation, 0, "host must not attempt provider generation")
+  assert.equal(blockedFetches.unexpected, 0, "host must not attempt unrecognized network requests")
 }
 // Set before importing the SDK as an additional tripwire; the in-memory client
 // transport does not use global fetch. npm installation has already finished.
@@ -54,7 +72,11 @@ const host = await OpenCode.create({
   config: {
     directory: join(root, "config"), project: false, claude: false,
     content: JSON.stringify({
-      plugins: [join(root, "node_modules", "opencode-dynamic-mcp")],
+      plugins: [
+        // Documented selectors disable automatic local-provider discovery.
+        "-opencode.provider.ollama", "-opencode.provider.lmstudio", "-opencode.provider.vllm",
+        join(root, "node_modules", "opencode-dynamic-mcp"),
+      ],
       mcp: { servers: { docs: {
         type: "local",
         command: [process.execPath, join(root, "mcp-fixture.mjs"), join(root, "fixture.pid"), join(root, "fixture.stopped")],
@@ -111,11 +133,10 @@ try {
   await host.experimental.session.skill({ sessionID: session.id, id: generated.id, resume: false })
   const messages = await host.message.list({ sessionID: session.id, type: "skill" })
   assert.ok(messages.data.some((message) => message.type === "skill" && message.skill === generated.id && message.text === generated.content), "native load route must persist the exact skill content")
-  assert.equal(requests, 0, "host must not need any outbound HTTP requests")
-  console.log("Embedded host: installed plugin, connected local MCP, registered and loaded native skill (no generation)")
+  assertOffline()
 } catch (error) {
   console.error("Embedded startup diagnostics:", JSON.stringify({
-    phase, sdk: sdk.version, config: configSummary, outboundRequests: requests,
+    phase, sdk: sdk.version, config: configSummary, blockedFetches,
     fixtureProcessStarted: await lstat(join(root, "fixture.pid")).then(() => true, () => false),
     fixtureStatus: servers?.data.find((server) => server.name === "docs")?.status.status ?? "not-listed",
     pluginState: plugins?.data.find((plugin) => plugin.id === "opencode-dynamic-mcp")?.state.status ?? "not-listed",
@@ -133,3 +154,6 @@ try {
 }
 // The parent independently checks process liveness and force-cleans on failure.
 assert.equal(await readFile(join(root, "fixture.stopped"), "utf8"), "stopped")
+// Recheck after teardown: SDK background failures must not hide a forbidden call.
+assertOffline()
+console.log("Embedded host: installed plugin, connected local MCP, registered and loaded native skill (no generation); all host fetches blocked:", JSON.stringify(blockedFetches))

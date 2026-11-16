@@ -1,6 +1,6 @@
 import { parseInstructions } from "./instructions.ts"
 
-interface Part {
+export interface Part {
   readonly type: string
   readonly text?: unknown
 }
@@ -14,6 +14,11 @@ export function stripTextParts<T extends Part>(parts: readonly T[], recognized: 
   const parsed = parseInstructions(joinTextParts(parts), recognized)
   if (parsed.status === "malformed") throw new Error("Malformed MCP instructions; refusing to dispatch this request.")
   const ranges = parsed.blocks.filter((block) => block.strip)
+  return projectTextRanges(parts, ranges)
+}
+
+/** Project ordered, non-overlapping ranges from the joined text span. */
+export function projectTextRanges<T extends Part>(parts: readonly T[], ranges: readonly { start: number; end: number }[]): T[] {
   let offset = 0
   let first = true
   return parts.map((part) => {

@@ -1,43 +1,13 @@
-import { Plugin, Skill } from "@opencode/plugin"
+import { Plugin } from "@opencode/plugin"
 import { Tool } from "@opencode/schema/tool"
-import { Activation, describe, revision, serverNamespace, skillId } from "./core.ts"
-import { parseInstructions, reconstructInstructions } from "./instructions.ts"
-import { matchesSnapshot } from "./skill-proof.ts"
-import { joinTextParts, stripTextParts } from "./request-text.ts"
-import type { SessionContext, SessionRequest } from "@opencode/plugin/promise/session"
+import { revision, serverNamespace, skillId } from "./core.ts"
+import { persistence, restoreHistory, type Guidance, type SessionState } from "./lifecycle.ts"
+import type { SessionRequest, SessionContext } from "@opencode/plugin/promise/session"
+import { field, prepareInstructions, text } from "./requests.ts"
+import { catalogSignature, generatedSkill, nativeRouting, type ManagedServer } from "./catalog.ts"
+import { matchesSnapshot, readOwnedRevision } from "./skill-proof.ts"
 
-interface Guidance {
-  body: string
-  revision: string
-}
-
-interface Server {
-  id: string
-  namespace: string
-  connected: boolean
-  tools: { id: string; name: string; description: string }[]
-  guidance?: Guidance
-}
-
-function record(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value)
-}
-
-function field(value: unknown, key: string): unknown {
-  return record(value) ? value[key] : undefined
-}
-
-function text(value: unknown): string {
-  if (typeof value === "string") return value
-  if (!Array.isArray(value)) return ""
-  return value.filter((part) => field(part, "type") === "text")
-    .map((part) => field(part, "text")).filter((part) => typeof part === "string").join("\n")
-}
-
-const marker = (name: string, rev: string) => `[opencode-dynamic-mcp-revision:${skillId(name)}:${rev}]`
 const resourceHelper = (id: string) => id === "opencode_list_mcp_resources" || id === "opencode_read_mcp_resource"
-const getExpectedSkillContent = (name: string, guidance: Guidance, toolIDs: readonly string[]) =>
-  `${marker(name, guidance.revision)}\nUse native tools for ${name}, not execute. Tool IDs: ${[...toolIDs].sort().join(", ")}.\nThe native routing above supersedes any injected Code Mode routing below.\n\n${guidance.body}`
 
 /** Initial adapter for the public OpenCode 2.3.0 contract. */
 export default Plugin.define({
@@ -53,345 +23,413 @@ export default Plugin.define({
       throw new Error(`opencode-dynamic-mcp requires stable OpenCode 2.x >=2.3.0; received ${JSON.stringify(version)}.`)
     }
     const registrations: { dispose(): Promise<void> }[] = []
+    const durable = persistence(ctx.storage)
+    let disposed = false
+    let eventsHealthy = true
+    const deleted = new Set<string>()
+    try {
     const configured = new Set<string>()
-    const servers = new Map<string, Server>()
     registrations.push(await ctx.mcp.transform((editor) => {
-      configured.clear()
-      const namespaces = new Set<string>()
-      const ids = new Set<string>()
-      for (const [name, config] of editor.list()) {
+      for (const [name] of editor.list()) {
         configured.add(name)
-        const namespace = serverNamespace(name)
-        if (namespaces.has(namespace)) throw new Error(`MCP namespace collision: ${namespace}`)
-        namespaces.add(namespace)
-        const id = skillId(name)
-        if (ids.has(id)) throw new Error(`Skill collision: ${id}`)
-        ids.add(id)
-        if (!servers.has(name)) servers.set(name, { id, namespace, connected: false, tools: [] })
-        // Late connections must produce native tools before Code Mode builds
-        // its inventory, including servers that are currently disabled/pending.
-        if (config.codemode !== false) editor.update(name, (draft) => { draft.codemode = false })
+        // The MCP producer propagates this option BEFORE Tool.snapshot().
+        // Include pending/disabled servers, so a later connection is native too.
+        editor.update(name, (server) => { server.codemode = false })
       }
     }))
-    const sessions = new Map<string, {
-      activation: Activation
-      guidance: Map<string, Guidance>
-      eligible: Set<string>
-      known: boolean
-      recognized: Set<string>
-      expected: Map<string, string>
-    }>()
-    const state = (id: string) => {
-      let session = sessions.get(id)
-      if (!session) {
-        session = { activation: new Activation(), guidance: new Map(), eligible: new Set(), known: false, recognized: new Set(), expected: new Map() }
-        sessions.set(id, session)
+    const servers = new Map<string, ManagedServer>()
+    const sessions = new Map<string, SessionState>()
+    const loads = new Map<string, Promise<SessionState>>()
+    const contexts = new Map<string, Promise<void>>()
+    const skillNames = new Map<string, string>()
+    const ownedSkillName = (id: string) => skillNames.get(id)
+      ?? [...configured].find((name) => skillId(name) === id)
+    const invalidate = (name: string) => {
+      for (const session of sessions.values()) {
+        session.eligible.delete(name)
+        session.guidance.delete(name)
       }
-      return session
+    }
+    const state = (id: string): Promise<SessionState> => {
+      let load = loads.get(id)
+      if (!load) {
+        load = durable.activation(id).then((activation) => {
+          const session = { activation, guidance: new Map<string, Guidance>(), eligible: new Set<string>(), known: false, recognized: new Set<string>() }
+          if (!deleted.has(id) && !disposed) sessions.set(id, session)
+          return session
+        })
+        loads.set(id, load)
+      }
+      return load
     }
     const allowed = (id: string, name: string) => {
-      const session = state(id)
+      const session = sessions.get(id)
+      if (!session || deleted.has(id) || disposed || !eventsHealthy) return false
       const guidance = session.guidance.get(name)
       return !!guidance && session.known && session.eligible.has(name)
-        && !!servers.get(name)?.connected && !!servers.get(name)?.tools.length
+        && !!servers.get(name)?.tools.length
         && session.activation.allows(name, guidance.revision)
+    }
+    const loadRevision = (id: string, name: string) => {
+      const session = sessions.get(id)
+      if (!session || deleted.has(id) || disposed || !eventsHealthy || !session.known
+        || !session.eligible.has(name) || !servers.get(name)?.tools.length) return
+      return session.guidance.get(name)?.revision
+    }
+    const expectedContent = (session: SessionState, name: string) => {
+      const server = servers.get(name)
+      const guidance = session.guidance.get(name)
+      return server && guidance && server.tools.length
+        ? generatedSkill(name, { ...server, guidance }).content : undefined
+    }
+    const initializing = (name: string): never => {
+      throw new Tool.Error({ message: `MCP ${name} is still initializing for this session. Retry after an authoritative context update; this is not an empty capability.` })
+    }
+    // Serialize discovery as well: context hooks and MCP events can race each other.
+    let refreshing = Promise.resolve()
+    const renderedSkills = new Map<string, { path: string; content: string }>()
+    const validateSkills = async () => {
+      const skills = (await ctx.skill.list()).data
+      for (const server of servers.values()) {
+        const expected = renderedSkills.get(server.id)
+        const matches = skills.filter((skill) => skill.id === server.id)
+        if (!expected || matches.length !== 1 || matches[0]!.path !== expected.path || matches[0]!.content !== expected.content)
+          throw new Error(`Skill collision: ${server.id}`)
+      }
+    }
+    let skillsRegistered = false
+    const refresh = () => {
+      const next = refreshing.catch(() => {}).then(async () => {
+        if (disposed) return
+        const previousCatalog = JSON.stringify([...servers].map(([name, server]) => [name, server.tools]))
+        const inventory = (await ctx.mcp.list()).data
+        // Runtime connect() can override persisted disabled:true. Configuration
+        // is recognition evidence only; final connected status owns gating.
+        for (const server of inventory) configured.add(server.name)
+        const connected = inventory.filter((server) => server.status.status === "connected")
+        const namespaces = new Set<string>()
+        for (const { name } of connected) {
+          const namespace = serverNamespace(name)
+          if (namespaces.has(namespace)) throw new Error(`MCP namespace collision: ${namespace}`)
+          namespaces.add(namespace)
+        }
+        const current = new Set(connected.map((server) => server.name))
+        const ids = new Set<string>()
+        for (const name of current) {
+          const id = skillId(name)
+          if (ids.has(id)) throw new Error(`Skill collision: ${id}`)
+          ids.add(id)
+        }
+        let changed = false
+        for (const name of servers.keys()) if (!current.has(name)) {
+          invalidate(name)
+          servers.delete(name)
+          changed = true
+        }
+        for (const name of current) if (!servers.has(name)) {
+          servers.set(name, { id: skillId(name), namespace: serverNamespace(name), tools: [], guidance: await durable.guidance(name), producerSignature: "", producerGeneration: 0 })
+          changed = true
+        }
+        skillNames.clear()
+        for (const [name, server] of servers) skillNames.set(server.id, name)
+        if (changed) {
+          await ctx.tool.reload()
+          await ctx.skill.reload()
+        }
+        const tools = await ctx.tool.list()
+        // Final metadata owns the displayed skill catalog, not execution guard
+        // generations. A supported later overlay may change description/schema.
+        for (const [name, server] of servers) {
+          const catalog = tools.filter((tool) => tool.id !== "skill" && !resourceHelper(tool.id)
+            && tool.options?.namespace === server.namespace)
+          server.tools = catalog.map(({ id, name, description }) => ({ id, name, description }))
+          for (const tool of catalog) ownership.set(tool.id, name)
+        }
+        if (previousCatalog !== JSON.stringify([...servers].map(([name, server]) => [name, server.tools]))) await ctx.skill.reload()
+        if (skillsRegistered) await validateSkills()
+      }).catch((error: unknown) => {
+        for (const session of sessions.values()) session.known = false
+        throw error
+      })
+      refreshing = next
+      return next
     }
     const deny = (name: string): never => {
       throw new Tool.Error({ message: `Load skill ${skillId(name)} successfully with current instructions before using ${name}.` })
     }
-    const refreshConnections = async () => {
-      const connected = new Set((await ctx.mcp.list()).data
-        .filter((server) => server.status.status === "connected").map((server) => server.name))
-      for (const [name, server] of servers) {
-        // Runtime status is authoritative even when persisted config says disabled.
-        server.connected = configured.has(name) && connected.has(name)
-        if (!server.connected) for (const session of sessions.values()) session.eligible.delete(name)
-      }
-    }
     const guardResources = async (sessionID: string, input: unknown) => {
-      await refreshConnections()
+      await state(sessionID)
+      await refresh()
       const scope = field(input, "server")
       // An omitted (or invalid) scope can reach every currently connected server.
       const targets = typeof scope === "string" && scope ? [scope]
-        : [...servers].filter(([, server]) => server.connected).map(([name]) => name)
-      for (const name of targets) if (servers.has(name) && !allowed(sessionID, name)) deny(name)
+        : [...servers.keys()]
+      for (const name of targets) if (configured.has(name) && !allowed(sessionID, name)) deny(name)
     }
-    await refreshConnections()
-    // Native V2 MCP producers assert permission internally before any RPC.
-    // This deny-only gate also protects executors captured from later producers,
-    // independently of transform order. Configured host denies bypass hooks;
-    // allowed/ask decisions are never upgraded here.
+    // Stock MCP/resource executors assert permission internally before RPC.
+    // Deny only, including late producer snapshots; never upgrade ask or deny.
     registrations.push(await ctx.permission.hook("evaluate", async (event) => {
       if (event.effect === "deny" || event.source?.type !== "tool") return
-      await refreshConnections()
+      await state(event.sessionID)
+      await refresh()
       let targets: string[]
       if (event.action === "opencode_list_mcp_resources") {
-        targets = event.resources.filter((name) => servers.has(name))
+        targets = event.resources.filter((name) => configured.has(name))
       } else if (event.action === "opencode_read_mcp_resource") {
         const name = field(event.metadata, "server")
         targets = typeof name === "string" ? [name] : []
       } else {
-        // Ambiguous namespace prefixes are deliberately deny-only: permission
-        // actions cannot disambiguate colliding effective names in old snapshots.
-        targets = [...servers].filter(([, server]) => event.action.startsWith(`${server.namespace}_`)).map(([name]) => name)
+        targets = [...configured].filter((name) => event.action.startsWith(`${serverNamespace(name)}_`))
         if (targets.length > 1) {
           event.effect = "deny"
           event.message = "Cannot determine a unique MCP server for this permission action."
           return
         }
       }
-      const closed = targets.find((name) => servers.has(name) && !allowed(event.sessionID, name))
+      const closed = targets.find((name) => configured.has(name) && !allowed(event.sessionID, name))
       if (closed) {
         event.effect = "deny"
         event.message = `Load skill ${skillId(closed)} successfully with current instructions before using ${closed}.`
       }
     }))
     const ownership = new Map<string, string>()
-    const owner = (namespace: string | undefined) => [...servers].find(([name, server]) =>
-      configured.has(name) && server.namespace === namespace)
-      ?? [...servers].find(([, server]) => server.namespace === namespace)
-    type Executor = Awaited<ReturnType<Plugin.Context["tool"]["list"]>>[number]["execute"]
-    const originals = new WeakMap<Executor, Executor>()
-    const nativeTransform: Parameters<Plugin.Context["tool"]["transform"]>[0] = (editor) => {
-      for (const tool of editor.list()) {
-        if (tool.id === "skill") {
-          editor.update(tool.id, (draft) => {
-            const execute = originals.get(draft.execute) ?? draft.execute
-            draft.execute = async (input, context) => {
-              const entry = [...servers].find(([, server]) => server.id === field(input, "id"))
-              if (!entry) return execute(input, context)
-              const [name, server] = entry
-              await refreshConnections()
-              const session = state(context.sessionID)
-              const start = session.guidance.get(name)?.revision
-              const expected = session.expected.get(name)
-              if (!start || !expected || !session.known || !session.eligible.has(name) || !server.connected || !server.tools.length) {
-                throw new Tool.Error({ message: `MCP ${name} is still initializing for this session. Retry after an authoritative context update; this is not an empty capability.` })
-              }
-              // V2.3.0's native skill executor only checks permission, prepares
-              // files/content, and returns; it publishes no session messages.
-              // Validate before returning its result, without rewriting proof
-              // or bypassing the original loader and permission checks.
-              const result = await execute(input, context)
-              await refreshConnections()
-              if (!session.known || !session.eligible.has(name) || session.guidance.get(name)?.revision !== start
-                || session.expected.get(name) !== expected || !server.connected || !server.tools.length
-                || !matchesSnapshot(text(result.content), server.id, start, expected)) {
-                throw new Tool.Error({ message: `Skill ${server.id} no longer matches this session's instructions. Retry after a fresh authoritative context update; no skill content was loaded.` })
-              }
-              return result
-            }
-            originals.set(draft.execute, execute)
-          })
-          continue
-        }
-        if (resourceHelper(tool.id)) {
-          editor.update(tool.id, (draft) => {
-            const execute = originals.get(draft.execute) ?? draft.execute
-            draft.execute = async (input, context) => {
-              await guardResources(context.sessionID, input)
-              return execute(input, context)
-            }
-            originals.set(draft.execute, execute)
-          })
-          continue
-        }
-        const entry = owner(tool.options?.namespace)
-        if (!entry) continue
-        const [name] = entry
-        editor.update(tool.id, (draft) => {
-          // Keep unrelated and future host options, including pinned, verbatim.
-          draft.options = { ...draft.options, codemode: false } as typeof draft.options
-          const execute = originals.get(draft.execute) ?? draft.execute
+    const nativeTransform: Parameters<typeof ctx.tool.transform>[0] = (editor) => {
+      const tools = editor.list()
+      for (const tool of tools) {
+        if (tool.id === "skill") editor.update(tool.id, (draft) => {
+          const execute = draft.execute
           draft.execute = async (input, context) => {
-            await refreshConnections()
-            if (!allowed(context.sessionID, name)) deny(name)
+            const id = field(input, "id")
+            const name = typeof id === "string" ? ownedSkillName(id) : undefined
+            if (!name) return execute(input, context)
+            const session = await state(context.sessionID)
+            await refresh()
+            const server = servers.get(name)
+            const start = loadRevision(context.sessionID, name)
+            const expected = expectedContent(session, name)
+            if (!server || !start || !expected) return initializing(name)
+            const generation = server.producerGeneration
+            // V2.3's native loader checks permission and prepares a result but
+            // writes no session records/events. Validate BEFORE exposing it.
+            const result = await execute(input, context)
+            await refresh()
+            if (servers.get(name) !== server || server.producerGeneration !== generation
+              || loadRevision(context.sessionID, name) !== start || expectedContent(session, name) !== expected
+              || !matchesSnapshot(text(result.content), server.id, start, expected)) {
+              throw new Tool.Error({ message: `Skill ${server.id} no longer matches this session's instructions. Retry after a fresh authoritative context update; no skill content was loaded.` })
+            }
+            return result
+          }
+        })
+        if (resourceHelper(tool.id)) editor.update(tool.id, (draft) => {
+          const execute = draft.execute
+          draft.execute = async (input, context) => {
+            await guardResources(context.sessionID, input)
             return execute(input, context)
           }
-          originals.set(draft.execute, execute)
         })
       }
-    }
-    let toolRegistration = await ctx.tool.transform(nativeTransform)
-    const collectCatalog = (tools: Awaited<ReturnType<Plugin.Context["tool"]["list"]>>) => {
-      ownership.clear()
-      for (const server of servers.values()) server.tools = []
-      for (const tool of tools) {
-        if (resourceHelper(tool.id)) continue
-        const entry = owner(tool.options?.namespace)
-        if (!entry) continue
-        const [name, server] = entry
-        ownership.set(tool.id, name)
-        server.tools.push({ id: tool.id, name: tool.name, description: tool.description })
-      }
-      return JSON.stringify([...servers].filter(([, server]) => server.connected)
-        .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
-        .map(([name, server]) => [name, [...server.tools].sort((a, b) => a.id < b.id ? -1 : a.id > b.id ? 1 : 0)]))
-    }
-    let catalog = collectCatalog(await ctx.tool.list())
-    registrations.push(await ctx.skill.transform((editor) => {
       for (const [name, server] of servers) {
-        if (!server.connected) continue
+        const catalog = tools.filter((tool) => tool.id !== "skill" && !resourceHelper(tool.id)
+          && tool.options?.namespace === server.namespace)
+        const signature = catalogSignature(catalog)
+        if (signature !== server.producerSignature) {
+          invalidate(name)
+          server.producerSignature = signature
+          server.producerGeneration++
+        }
+        const generation = server.producerGeneration
+        for (const tool of catalog) {
+          editor.update(tool.id, (draft) => {
+            // State rebuilds from base transforms, never from their old results.
+            // One own guard per replay; adapter wrapper identity is irrelevant.
+            const execute = draft.execute
+            draft.execute = async (input, context) => {
+              await refresh()
+              if (servers.get(name) !== server || server.producerGeneration !== generation
+                || !allowed(context.sessionID, name)) deny(name)
+              return execute(input, context)
+            }
+          })
+        }
+      }
+    }
+    registrations.push(await ctx.tool.transform(nativeTransform))
+    await refresh()
+    registrations.push(await ctx.skill.transform((editor) => {
+      renderedSkills.clear()
+      for (const [name, server] of servers) {
         if (editor.get(server.id)) throw new Error(`Skill collision: ${server.id}`)
-        const guidance = server.guidance
-        const pending = !server.tools.length || !guidance
-        editor.add({
-          id: Skill.ID.make(server.id), name: Skill.Name.make(`${name} MCP`),
-          description: describe(name, server.tools), autoinvoke: true,
-          path: Skill.Info.fields.path.make(`skill://opencode-dynamic-mcp/${server.id}`),
-          content: pending
-            ? `MCP ${name} is still initializing. This is NOT an empty capability declaration and does NOT activate tools. Retry this skill after the next authoritative context update; do not guess tool names.`
-            : getExpectedSkillContent(name, guidance, server.tools.map((tool) => tool.id)),
-        })
+        const skill = generatedSkill(name, server)
+        renderedSkills.set(server.id, skill)
+        editor.add(skill)
       }
     }))
-    await ctx.skill.list()
-
-    let refreshing: Promise<void> | undefined
-    const refreshCatalog = () => {
-      if (!refreshing) refreshing = (async () => {
-        await refreshConnections()
-        // MCP catalog producers may append transforms after ours. Replay the
-        // guards last, without comparing Promise API executor identities.
-        const previous = toolRegistration
-        toolRegistration = await ctx.tool.transform(nativeTransform)
-        await previous.dispose()
-        const next = collectCatalog(await ctx.tool.list())
-        if (next !== catalog) {
-          catalog = next
-          await ctx.skill.reload()
-        }
-      })().finally(() => { refreshing = undefined })
-      return refreshing
-    }
+    skillsRegistered = true
+    await validateSkills()
 
     registrations.push(await ctx.tool.hook("execute.before", async (event) => {
-      await refreshConnections()
+      await state(event.sessionID)
+      await refresh()
       if (event.tool === "skill") {
-        const entry = [...servers].find(([, server]) => server.id === field(event.input, "id"))
-        if (entry) {
-          const [name, server] = entry
-          const session = state(event.sessionID)
-          if (!server.connected || !server.tools.length || !session.known || !session.eligible.has(name)) {
-            throw new Tool.Error({ message: `MCP ${name} is still initializing for this session. Retry after an authoritative context update; this is not an empty capability.` })
-          }
+        const id = field(event.input, "id")
+        const name = typeof id === "string" ? skillNames.get(id) : undefined
+        if (name) {
+          if (!loadRevision(event.sessionID, name)) initializing(name)
         }
       }
       const name = ownership.get(event.tool)
-      if (name && !allowed(event.sessionID, name)) deny(name)
+      if (name && (!servers.get(name)?.tools.some((tool) => tool.id === event.tool) || !allowed(event.sessionID, name))) deny(name)
       if (resourceHelper(event.tool)) await guardResources(event.sessionID, event.input)
     }))
-    registrations.push(await ctx.tool.hook("execute.after", (event) => {
-      if (event.tool !== "skill" || event.status !== "completed") return
-      const entry = [...servers].find(([, server]) => server.id === field(event.input, "id"))
-      if (!entry) return
-      const [name, server] = entry
-      const session = state(event.sessionID)
+    // History/API events have no ordering provenance against a Tool completion.
+    // Check the CURRENT map here, not a copy taken before the history/API await.
+    const seed = (sessionID: string, session: SessionState, id: string, content: string) => {
+      const name = ownedSkillName(id)
+      if (!name || disposed || deleted.has(sessionID)) return false
+      const revision = readOwnedRevision(content, id)
+      if (!revision || Object.hasOwn(session.activation.serialize().active, name)) return false
+      // This may be stale/unknown relative to guidance. allowed() still requires
+      // known, eligible, ready evidence for this EXACT revision before execution.
+      session.activation.open(name, revision)
+      return true
+    }
+    const acceptTool = (session: SessionState, id: string, content: string) => {
+      const name = skillNames.get(id)
+      if (!name) return false
+      const server = servers.get(name)!
       const guidance = session.guidance.get(name)
-      if (!session.known || !session.eligible.has(name) || !server.connected || !server.tools.length || !guidance) return
-      const expected = session.expected.get(name)
-      if (expected && matchesSnapshot(text(event.result.content), server.id, guidance.revision, expected)) {
-        session.activation.open(name, guidance.revision)
-      }
+      const expected = expectedContent(session, name)
+      if (!session.known || !session.eligible.has(name) || !server.tools.length || !guidance
+        || !expected || !matchesSnapshot(content, server.id, guidance.revision, expected)
+        || session.activation.allows(name, guidance.revision)) return false
+      session.activation.open(name, guidance.revision)
+      return true
+    }
+    registrations.push(await ctx.tool.hook("execute.after", async (event) => {
+      if (event.tool !== "skill" || event.status !== "completed") return
+      const id = field(event.input, "id")
+      const session = await state(event.sessionID)
+      if (!deleted.has(event.sessionID) && typeof id === "string" && acceptTool(session, id, text(event.result.content)))
+        await durable.saveActivation(event.sessionID, session.activation)
     }))
-    const rewrite = async (event: SessionRequest & { tools?: SessionContext["tools"] }, primary: boolean) => {
-      const session = state(event.sessionID)
-      // Revoke request authority before validation: a rejected request must not
-      // leave an older executable snapshot authorized by the previous request.
-      if (primary) {
-        session.known = false
-        session.eligible = new Set()
-        await refreshCatalog()
-      }
+    const context = async (event: SessionContext) => {
+      if (disposed) throw new Error("opencode-dynamic-mcp has been disposed")
+      const session = await state(event.sessionID)
+      session.known = false
+      session.eligible = new Set()
+      await refresh()
       // Use the ORIGINAL request inventory before hiding closed tools. Missing
       // tools reflect this request's permissions, not global server removal.
-      const eligible = event.tools ? new Set([...ownership].filter(([id, name]) =>
-        Object.hasOwn(event.tools!, id) && servers.get(name)?.connected).map(([, name]) => name)) : new Set(session.eligible)
-      const inventories = event.system.map((part) => field(field(part.metadata, "experimental"), "instructions"))
-        .filter((inventory) => inventory !== undefined)
-      const updates = event.messages.filter((message) => message.role === "system"
-        && message.metadata?.notice === "instructions")
-        .map((message) => joinTextParts(message.content))
-      // Recognition is not authorization. Disabled, pending and historical
-      // servers still need suppression, even when absent from request tools.
-      const recognized = new Set([...configured, ...session.recognized])
-      const parse = (value: string) => {
-        const parsed = parseInstructions(value, recognized)
-        if (parsed.status === "malformed") throw new Error("Malformed MCP instructions; refusing to dispatch this request.")
-        return parsed
-      }
-      const discover = (source: string, notice: boolean) => {
-        const parsed = parse(source)
-        const candidates = new Set(recognized)
-        for (const block of parsed.blocks) {
-          // Reuse the parser's grammar to read otherwise-unrecognized bare
-          // names. Only a native notice group below may establish them as MCP.
-          const entries = block.kind === "wrapper" ? block.entries
-            : parse(`<mcp_instructions>${source.slice(block.start, block.end)}</mcp_instructions>`).entries
-          for (const entry of entries) {
-            candidates.add(entry.name)
-            if (block.kind === "wrapper") recognized.add(entry.name)
-          }
-        }
-        if (!notice) return
-        for (const block of parsed.blocks) {
-          const evidence = reconstructInstructions([], [source.slice(0, block.end)], candidates)
-          if (evidence.status === "known") for (const name of evidence.servers.keys()) recognized.add(name)
-        }
-      }
-      for (const inventory of inventories) {
-        if (!Array.isArray(inventory)) continue
-        for (const entry of inventory) {
-          if (field(entry, "key") !== "core/mcp-guidance") continue
-          const source = field(entry, "text")
-          if (typeof source === "string") discover(source, false)
-        }
-      }
-      for (const update of updates) discover(update, true)
-      const snapshot = reconstructInstructions(inventories.length === 1 ? inventories[0] : undefined, updates, recognized)
-      // Prepare every policy edit before committing any edits or promoting
-      // guidance. Never use the malformed parser sentinel as replacement text.
-      const system = stripTextParts(event.system, recognized)
-      const messages = event.messages.map((message) => message.role !== "system" ? message : {
-        ...message,
-        content: stripTextParts(message.content, recognized),
-      })
-      if (primary) {
-        session.recognized = recognized
-        session.known = snapshot.status === "known"
-      }
+      const eligible = new Set([...ownership].filter(([id, name]) => Object.hasOwn(event.tools, id)
+        && servers.get(name)?.tools.some((tool) => tool.id === id)).map(([, name]) => name))
+      const prepared = prepareInstructions(event, new Set([...configured, ...session.recognized]))
+      const { snapshot } = prepared
+      session.recognized = prepared.recognized
+      session.known = snapshot.status === "known"
       let changed = false
-      if (primary && snapshot.status === "known") {
+      if (snapshot.status === "known") {
         session.eligible = eligible
         for (const name of eligible) {
           const body = snapshot.servers.get(name) ?? ""
           const guidance = { body, revision: revision(body) }
           session.guidance.set(name, guidance)
           const server = servers.get(name)!
-          session.expected.set(name, getExpectedSkillContent(name, guidance, server.tools.map((tool) => tool.id)))
           if (server.guidance?.revision !== guidance.revision) {
             server.guidance = guidance
+            await durable.saveGuidance(name, guidance)
             changed = true
           }
         }
       }
-      if (changed) await ctx.skill.reload()
-      // Strip only trusted system text; user/assistant quotations are not evidence.
-      event.system = system
-      event.messages = messages
-      if (event.tools) for (const [id, name] of ownership) if (!eligible.has(name) || !allowed(event.sessionID, name)) delete event.tools[id]
-      const active = [...eligible].filter((name) => allowed(event.sessionID, name))
-      if (active.length) event.system.push({ type: "text", text: active.map((name) =>
-        `<loaded_mcp_skill name="${skillId(name)}">\n${session.guidance.get(name)!.body}\n</loaded_mcp_skill>`).join("\n") })
+      if (changed) {
+        await ctx.skill.reload()
+        await validateSkills()
+      }
+      if (!deleted.has(event.sessionID) && session.known
+        && await restoreHistory(ctx, event.sessionID, (id, content) => seed(event.sessionID, session, id, content))
+        && !deleted.has(event.sessionID))
+        await durable.saveActivation(event.sessionID, session.activation)
+      event.system = prepared.system
+      event.messages = prepared.messages
+      suppress(event, session)
     }
-    registrations.push(await ctx.session.hook("context", (event) => rewrite(event, true)))
-    registrations.push(await ctx.session.hook("generate", (event) => rewrite(event, false)))
-    registrations.push(await ctx.session.hook("compaction", (event) => rewrite(event, false)))
-    registrations.push(await ctx.session.hook("title", (event) => rewrite(event, false)))
+    registrations.push(await ctx.session.hook("context", (event) => {
+      const pending = (contexts.get(event.sessionID) ?? Promise.resolve()).catch(() => {}).then(() => context(event))
+        .catch((error: unknown) => {
+          const session = sessions.get(event.sessionID)
+          if (session) session.known = false
+          throw error
+        })
+      contexts.set(event.sessionID, pending)
+      void pending.finally(() => {
+        if (contexts.get(event.sessionID) === pending) contexts.delete(event.sessionID)
+      }).catch(() => {})
+      return pending
+    }))
+    const suppress = (event: SessionRequest | SessionContext, session: SessionState) => {
+      if ("tools" in event) for (const [id, name] of ownership) {
+        if (!servers.get(name)?.tools.some((tool) => tool.id === id) || !allowed(event.sessionID, name)) delete event.tools[id]
+      }
+      const active = [...session.eligible].filter((name) => allowed(event.sessionID, name)
+        && (!("tools" in event) || servers.get(name)!.tools.some((tool) => Object.hasOwn(event.tools, tool.id))))
+      if (active.length) event.system.push({ type: "text", text: active.map((name) =>
+        `<loaded_mcp_skill name="${skillId(name)}">\n${nativeRouting(name, servers.get(name)!)}\n\n${session.guidance.get(name)!.body}\n</loaded_mcp_skill>`).join("\n") })
+    }
+    for (const hook of ["compaction", "generate", "title"] as const) {
+      registrations.push(await ctx.session.hook(hook, async (event) => {
+        if (disposed) throw new Error("opencode-dynamic-mcp has been disposed")
+        const session = await state(event.sessionID)
+        try {
+          await refresh()
+          const prepared = prepareInstructions(event, new Set([...configured, ...session.recognized]))
+          event.system = prepared.system
+          event.messages = prepared.messages
+          suppress(event, session)
+        } catch (error) {
+          session.known = false
+          throw error
+        }
+      }))
+    }
+    const controller = new AbortController()
+    const events = (async () => {
+      for await (const event of ctx.event.subscribe({ types: ["session.deleted", "session.skill.activated", "mcp.status.changed", "config.updated"], signal: controller.signal })) {
+        if (disposed) break
+        if (event.type === "session.deleted") {
+          const id = event.data.sessionID
+          deleted.add(id)
+          sessions.delete(id)
+          loads.delete(id)
+          await durable.removeSession(id)
+        } else if (event.type === "session.skill.activated") {
+          const { sessionID, id, text } = event.data
+          const session = await state(sessionID)
+          if (seed(sessionID, session, id, text)) await durable.saveActivation(sessionID, session.activation)
+        } else await refresh()
+      }
+    })()
+    // Always observe stream failures; disposal also awaits the consumer.
+    void events.catch(() => {
+      eventsHealthy = false
+      for (const session of sessions.values()) session.known = false
+    })
+    registrations.push({ dispose: async () => { controller.abort(); await events.catch(() => {}) } })
     return async () => {
-      await refreshing
-      await toolRegistration.dispose()
+      disposed = true
+      controller.abort()
+      await events.catch(() => {})
+      await Promise.allSettled(contexts.values())
+      await refreshing.catch(() => {})
       for (const registration of registrations.reverse()) await registration.dispose()
+      await durable.flush()
+      sessions.clear()
+      loads.clear()
+    }
+    } catch (error) {
+      disposed = true
+      for (const registration of registrations.reverse()) await registration.dispose()
+      throw error
     }
   },
 })

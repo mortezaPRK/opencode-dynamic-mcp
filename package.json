@@ -1,6 +1,7 @@
 {
   "name": "opencode-dynamic-mcp",
   "version": "0.1.0",
+  "description": "On-demand native skills for connected MCP servers in OpenCode V2.",
   "private": true,
   "type": "module",
   "exports": {
@@ -9,10 +10,20 @@
       "import": "./dist/index.js"
     }
   },
-  "files": [
-    "dist"
-  ],
   "license": "MIT",
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "mcp",
+    "model-context-protocol",
+    "skills",
+    "context"
+  ],
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
   "repository": {
     "type": "git",
     "url": "git+https://github.com/mortezaPRK/opencode-dynamic-mcp.git"

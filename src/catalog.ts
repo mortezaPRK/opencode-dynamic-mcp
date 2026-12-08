@@ -21,7 +21,17 @@ interface CatalogTool {
   input: unknown
   output?: unknown
   freeform?: unknown
-  options?: { namespace?: string; codemode?: boolean }
+  /** 2.4 replaced the boolean with a descriptor object; both only signal native routing here. */
+  options?: {
+    namespace?: string
+    codemode?: boolean | {
+      readonly pinned?: boolean
+      readonly description?: string
+      readonly input?: unknown
+      readonly output?: unknown
+      readonly idempotent?: boolean
+    }
+  }
 }
 
 /** MCP metadata is JSON. Ignore executors: the Promise adapter rewraps every read. */

@@ -1,0 +1,68 @@
+name: Publish npm package
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Verify and upload the tarball without publishing
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npm-release
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - run: npm ci --no-audit --no-fund
+      - run: npm test
+      - run: npm run typecheck
+      - name: Pack and smoke-test the release tarball
+        env:
+          OPENCODE_SMOKE_TARBALL: ${{ runner.temp }}/release.tgz
+        run: |
+          filename=$(npm pack --json --pack-destination "$RUNNER_TEMP" | node -p 'JSON.parse(require("node:fs").readFileSync(0, "utf8"))[0].filename')
+          mv "$RUNNER_TEMP/$filename" "$OPENCODE_SMOKE_TARBALL"
+          npm run test:host
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: ${{ runner.temp }}/release.tgz
+          if-no-files-found: error
+
+  publish:
+    if: ${{ !inputs.dry_run }}
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-package
+      - run: npm publish ./release.tgz --access public --ignore-scripts
+        env:
+          # The source repository is private. npm supports OIDC without provenance.
+          NPM_CONFIG_PROVENANCE: "false"

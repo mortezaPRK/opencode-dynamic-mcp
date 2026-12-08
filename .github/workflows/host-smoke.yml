@@ -2,15 +2,46 @@ name: Embedded host smoke
 
 on:
   pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "23 5 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  versions:
+    name: Discover published OpenCode versions
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.discover.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - id: discover
+        shell: bash
+        run: |
+          matrix=$(npm view --registry=https://registry.npmjs.org @opencode/sdk versions dist-tags --json | node smoke/host-matrix.ts)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "Testing OpenCode host versions: $matrix"
+
   host:
+    needs: versions
+    name: OpenCode ${{ matrix.host }}
     runs-on: ubuntu-latest
     timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.versions.outputs.matrix) }}
+    env:
+      OPENCODE_HOST_VERSION: ${{ matrix.host }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -22,4 +53,39 @@ jobs:
           cache: npm
           registry-url: https://registry.npmjs.org
       - run: npm ci --registry=https://registry.npmjs.org --no-audit --no-fund
-      - run: npm run test:host
+      - id: smoke
+        run: npm run test:host
+      - name: Record compatibility result
+        if: ${{ always() }}
+        env:
+          SMOKE_OUTCOME: ${{ steps.smoke.outcome }}
+        run: |
+          mkdir -p results
+          printf '%s\n' "$SMOKE_OUTCOME" > "results/$OPENCODE_HOST_VERSION.txt"
+      - uses: actions/upload-artifact@v4
+        if: ${{ always() }}
+        with:
+          name: host-${{ matrix.host }}
+          path: results/*.txt
+          if-no-files-found: error
+
+  summary:
+    name: Compatibility summary
+    needs: [versions, host]
+    if: ${{ always() && needs.versions.result == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: host-*
+          path: results
+          merge-multiple: true
+      - env:
+          HOST_MATRIX: ${{ needs.versions.outputs.matrix }}
+        run: node smoke/host-summary.ts >> "$GITHUB_STEP_SUMMARY"

@@ -68,16 +68,16 @@ or managed OpenCode config. Select a different host with, for example,
 The public package name is `@mortz.prk/opencode-dynamic-mcp`. After publication,
 users can install it with `opencode plugin add @mortz.prk/opencode-dynamic-mcp`.
 
-- Use the **Publish npm package** GitHub workflow on `main`. A dry run is the
-  default: it runs tests and uploads the exact tarball that passed host smoke.
-- For the first release, publish that reviewed tarball from an authenticated
-  npm account with access to `@mortz.prk` (`npm publish ./release.tgz --access public`).
-  Then configure [npm Trusted Publishing](https://docs.npmjs.com/trusted-publishers/)
-  for `mortezaPRK/opencode-dynamic-mcp`, workflow `publish.yml`, and allow `npm publish`.
-- For later releases, merge the version bump (`package.json` and
-  `package-lock.json`), then run the workflow with dry run unchecked. No npm
-  token or release PAT is needed in CI once trust is set up. The repository may
-  remain private; npm provenance is unavailable for private source repositories.
+Run **Release npm package** on `main` and choose `patch`, `minor`, or `major`.
+Like Auto Mode, it commits and tags the version bump, publishes to npm, and
+creates a GitHub release. It also smoke-tests the packed plugin before pushing
+anything.
+
+Set the GitHub Actions `RELEASE_PAT` secret to a token that can push the release
+commit and tag. Configure [npm Trusted Publishing](https://docs.npmjs.com/trusted-publishers/)
+for `mortezaPRK/opencode-dynamic-mcp`, workflow `publish.yml`, and allow `npm publish`.
+No npm token is needed in CI once trust is set up. The repository may remain
+private; npm provenance is unavailable for private source repositories.
 
 ## License
 

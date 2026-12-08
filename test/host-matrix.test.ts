@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { hostMatrix } from "../smoke/host-matrix.ts"
+import { hostMatrix, isHistoricalProbe } from "../smoke/host-matrix.ts"
 import { summarizeHosts } from "../smoke/host-summary.ts"
 
 const minimum = "2.0.0"
@@ -20,6 +20,11 @@ test("CI keeps its compatibility anchors and picks up new stable V2 releases and
 test("CI fails discovery instead of silently dropping a required target", () => {
   assert.throws(() => hostMatrix({ versions: [rune, dev], "dist-tags": { dev } }), /pinned compatibility target/)
   assert.throws(() => hostMatrix({ versions: [minimum, rune], "dist-tags": { dev } }), /dev tag/)
+})
+
+test("historical probes do not include the supported floor, newer releases, or dev", () => {
+  for (const version of ["2.0.32", "2.1.4", "2.2.5"]) assert.equal(isHistoricalProbe(version), true)
+  for (const version of ["2.2.6", "2.2.10", "2.10.0", dev]) assert.equal(isHistoricalProbe(version), false)
 })
 
 test("summary distinguishes earliest pass from the contiguous floor", () => {

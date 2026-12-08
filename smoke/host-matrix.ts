@@ -2,6 +2,12 @@
 import { readFileSync } from "node:fs"
 import { pathToFileURL } from "node:url"
 
+export const supportedFloor = "2.2.6"
+
+export function isHistoricalProbe(version: string) {
+  return /^2\.\d+\.\d+$/.test(version) && version.localeCompare(supportedFloor, "en", { numeric: true }) < 0
+}
+
 export function hostMatrix({ versions, "dist-tags": tags }: { versions: string[]; "dist-tags"?: Record<string, string> }) {
   const minimum = "2.0.0"
   const rune = "0.0.0-dev-1415"
@@ -20,5 +26,6 @@ export function hostMatrix({ versions, "dist-tags": tags }: { versions: string[]
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  console.log(JSON.stringify(hostMatrix(JSON.parse(readFileSync(0, "utf8")))))
+  const matrix = hostMatrix(JSON.parse(readFileSync(0, "utf8")))
+  console.log(JSON.stringify(process.argv[2] === "--historical" ? matrix.host.filter(isHistoricalProbe) : matrix))
 }

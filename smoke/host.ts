@@ -8,12 +8,13 @@ import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { test } from "node:test"
+import { supportedFloor } from "./host-matrix.ts"
 
 const repository = fileURLToPath(new URL("../", import.meta.url))
 const registry = "https://registry.npmjs.org"
 // Embedded host release to prove against. Defaults to the oldest supported stable
 // version; point OPENCODE_HOST_VERSION at another stable or preview release.
-const hostVersion = process.env.OPENCODE_HOST_VERSION ?? "2.3.0"
+const hostVersion = process.env.OPENCODE_HOST_VERSION ?? supportedFloor
 
 function isMissing(error: unknown) {
   return error instanceof Error && "code" in error && error.code === "ESRCH"

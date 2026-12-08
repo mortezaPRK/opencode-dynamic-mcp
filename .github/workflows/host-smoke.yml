@@ -18,6 +18,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       matrix: ${{ steps.discover.outputs.matrix }}
+      historical: ${{ steps.discover.outputs.historical }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -28,7 +29,10 @@ jobs:
       - id: discover
         shell: bash
         run: |
-          matrix=$(npm view --registry=https://registry.npmjs.org @opencode/sdk versions dist-tags --json | node smoke/host-matrix.ts)
+          npm view --registry=https://registry.npmjs.org @opencode/sdk versions dist-tags --json > "$RUNNER_TEMP/opencode-versions.json"
+          matrix=$(node smoke/host-matrix.ts < "$RUNNER_TEMP/opencode-versions.json")
+          historical=$(node smoke/host-matrix.ts --historical < "$RUNNER_TEMP/opencode-versions.json")
+          echo "historical=$historical" >> "$GITHUB_OUTPUT"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
           echo "Testing OpenCode host versions: $matrix"
 
@@ -54,6 +58,9 @@ jobs:
           registry-url: https://registry.npmjs.org
       - run: npm ci --registry=https://registry.npmjs.org --no-audit --no-fund
       - id: smoke
+        # Older releases are discovery probes, not supported targets. Record
+        # their real outcomes below without blocking the supported range.
+        continue-on-error: ${{ contains(fromJSON(needs.versions.outputs.historical), matrix.host) }}
         run: npm run test:host
       - name: Record compatibility result
         if: ${{ always() }}

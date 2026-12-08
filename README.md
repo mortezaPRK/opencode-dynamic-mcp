@@ -54,7 +54,9 @@ V2 SDK in `>=2.0.0 <3.0.0`, the pinned Rune dev build `0.0.0-dev-1415`, and the
 current npm `dev` release. It runs on pull requests, pushes to `main`, daily,
 and on demand. The run's **Compatibility summary** reports the oldest passing
 stable release and the lowest release with no gaps up through the newest tested
-stable. Inclusion in the matrix is not a support claim. A failure can also be
+stable. **2.2.6 is the current verified floor.** Older releases still run as
+non-blocking compatibility probes, and their real results appear in the same
+summary. Supported stable and dev failures still fail CI. A failure can also be
 an SDK or test-harness limitation; open the corresponding job for details.
 
 Host smoke installs the packed plugin into an isolated OpenCode host. A scripted

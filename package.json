@@ -1,6 +1,6 @@
 {
   "name": "@mortz.prk/opencode-dynamic-mcp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "On-demand MCP server instructions for OpenCode V2 Code Mode.",
   "publishConfig": {
     "access": "public",

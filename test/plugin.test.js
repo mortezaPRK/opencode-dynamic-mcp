@@ -215,15 +215,23 @@ test("resource helpers require exact activation and omitted scope checks every c
   await assert.rejects(before(h, "two", "opencode_list_mcp_resources"), /Load skill/)
 })
 
-test("startup diagnoses unsupported or unverifiable host versions instead of staying pending", async () => {
-  for (const version of ["1.99.0", "2.0.0", "2.2.7", "3.0.0", "12.3.0", "2.3.0-beta.1", "dev", "v2.3.0", "2.03.0", ""]) {
-    await assert.rejects(host({ version }), /requires stable OpenCode 2.x >=2.3.0/)
-  }
-  await assert.rejects(plugin.setup({}), /requires stable OpenCode 2.x >=2.3.0/)
-  for (const version of ["2.3.0+build.1", "2.3.1", "2.10.0"]) {
+test("compatible V2 releases and previews load without an override", async () => {
+  for (const version of ["2.3.0+build.1", "2.3.1", "2.10.0", "2.3.0-beta.1", "0.0.0-dev-1415"]) {
     const h = await host({ version })
+    assert.ok(await h.skill(id))
     await h.cleanup()
   }
+})
+
+test("unsupported versions and incomplete host contracts do not install hooks", async () => {
+  for (const version of ["1.99.0", "2.2.7", "3.0.0", "12.3.0", "dev", "v2.3.0", "2.03.0", ""]) {
+    const h = await host({ version })
+    assert.equal(await h.skill(id), undefined)
+    assert.ok((await h.snapshot()).codeMode.has("docs_lookup"))
+    await h.cleanup()
+  }
+  const cleanup = await plugin.setup({ app: { version: "2.4.6" }, mcp: { transform: () => assert.fail("must not mutate incomplete host") } })
+  await cleanup()
 })
 
 test("renderer SYSTEM updates promote guidance without relying on stored notice metadata", async () => {
@@ -333,7 +341,7 @@ test("removing a configured permission-filtered server does not close an eligibl
   await assert.rejects(h.call("one", "mail_lookup"), /Load skill/)
 })
 
-test("malformed markup aborts atomically, preserves critical policy, and revokes existing executors", async () => {
+test("malformed markup pauses managed MCP without failing the turn or dropping critical policy", async () => {
   for (const location of ["system", "message", "inventory"]) {
     const h = await host()
     await h.context()
@@ -350,9 +358,10 @@ test("malformed markup aborts atomically, preserves critical policy, and revokes
     if (location === "inventory") system[0].metadata.experimental.instructions[0].text = malformed
     const event = { sessionID: "one", system, messages, tools: { docs_lookup: { description: "docs", input: {} } } }
     const original = structuredClone(event)
-    await assert.rejects(h.fire("session", "context", event), /Malformed MCP instructions.*refusing to dispatch/)
-    assert.deepEqual(event, original)
-    assert.equal(event.system, system)
+    await h.fire("session", "context", event)
+    assert.deepEqual(event.system.slice(0, -1), original.system)
+    assert.match(event.system.at(-1).text, /Dynamic MCP is paused/)
+    assert.equal(event.tools.docs_lookup, undefined)
     assert.equal(event.messages, messages)
     assert.equal((await h.skill(id)).content, known)
     await assert.rejects(executor({}, { sessionID: "one" }), /Load skill/)
@@ -809,8 +818,9 @@ test("split system markup is suppressed per logical message without losing polic
     { role: "system", content: [{ type: "text", text: "</mcp_instructions>" }] },
   ]
   const malformed = { sessionID: "one", system, messages, tools: { docs_lookup: {} } }
-  await assert.rejects(h.fire("session", "generate", malformed), /Malformed MCP instructions/)
-  assert.equal(malformed.system, system)
+  await h.fire("session", "generate", malformed)
+  assert.deepEqual(malformed.system.slice(0, -1), system)
+  assert.equal(malformed.tools.docs_lookup, undefined)
   assert.equal(malformed.messages, messages)
   await assert.rejects(h.call("one", "docs_lookup"), /Load skill/)
   await h.context("one", { docs: "split\nbody" })

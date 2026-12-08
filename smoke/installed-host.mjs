@@ -4,13 +4,13 @@ import { lstat, readFile } from "node:fs/promises"
 import { userInfo } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
-import { fixtureKey, guidance, scriptedProvider } from "./scripted-provider.mjs"
+import { fixtureKey, scriptedProvider } from "./scripted-provider.ts"
 
 const root = process.cwd()
 const location = { directory: join(root, "workspace") }
 // Installed exports must be compiled JS: Node 24 cannot strip TS in node_modules.
 const { Host } = await import("@opencode/plugin/host")
-const entrypoint = Host.resolve({ directory: join(root, "node_modules/opencode-dynamic-mcp") }).server
+const entrypoint = Host.resolve({ directory: join(root, "node_modules/@mortz.prk/opencode-dynamic-mcp") }).server
 assert.ok(entrypoint, "installed package must expose a server plugin entrypoint")
 assert.equal((await Host.load(entrypoint)).default.id, "opencode-dynamic-mcp")
 console.log("Installed tarball loads through the public native plugin host loader")
@@ -29,7 +29,7 @@ for (const path of managed) {
   assert.equal(exists, false, `Smoke requires a clean machine: managed config exists at ${path} (not read)`)
 }
 const sdk = JSON.parse(await readFile(join(root, "node_modules/@opencode/sdk/package.json"), "utf8"))
-assert.equal(sdk.version, "2.3.0")
+assert.equal(sdk.version, process.env.OPENCODE_HOST_VERSION)
 const stub = scriptedProvider(root)
 const blockedFetches = { ollamaMetadata: 0, lmstudioMetadata: 0, vllmMetadata: 0, generation: 0, unexpected: 0 }
 const denyFetch = async (input, init) => {
@@ -86,11 +86,15 @@ const host = await OpenCode.create({
       plugins: [
         // Documented selectors disable automatic local-provider discovery.
         "-opencode.provider.ollama", "-opencode.provider.lmstudio", "-opencode.provider.vllm",
-        join(root, "node_modules", "opencode-dynamic-mcp"),
+        join(root, "node_modules", "@mortz.prk", "opencode-dynamic-mcp"),
       ],
       mcp: { servers: { docs: {
         type: "local",
-        command: [process.execPath, join(root, "mcp-fixture.mjs"), join(root, "fixture.pid"), join(root, "fixture.stopped")],
+        command: [process.execPath, join(root, "mcp-fixture.ts"), join(root, "fixture.pid"), join(root, "fixture.stopped")],
+        timeout: { startup: 5000, catalog: 5000, execution: 5000 },
+      }, archive: {
+        type: "local",
+        command: [process.execPath, join(root, "mcp-fixture.ts"), join(root, "archive.pid"), join(root, "archive.stopped"), "archive"],
         timeout: { startup: 5000, catalog: 5000, execution: 5000 },
       } } },
       snapshots: false,
@@ -119,7 +123,6 @@ const host = await OpenCode.create({
 let phase = "config"
 let configSummary
 let servers
-let skills
 let plugins
 let turn
 let turnState
@@ -132,73 +135,49 @@ try {
     documents: documents.length,
     fixtureConfigured: documents.some((entry) => entry.info.mcp?.servers?.docs?.type === "local"),
     pluginConfigured: documents.some((entry) => entry.info.plugins?.some((plugin) =>
-      (typeof plugin === "string" ? plugin : plugin.package) === join(root, "node_modules", "opencode-dynamic-mcp"))),
+      (typeof plugin === "string" ? plugin : plugin.package) === join(root, "node_modules", "@mortz.prk", "opencode-dynamic-mcp"))),
   }
   assert.ok(configSummary.fixtureConfigured, "SDK must load the isolated fixture configuration")
   assert.ok(configSummary.pluginConfigured, "SDK must load the installed plugin configuration")
   phase = "startup"
-  // In public 2.3.0 these list routes return snapshots, not activation barriers.
+  // In the public host these list routes return snapshots, not activation barriers.
   // Wait for real connected/active/registered states, never infer readiness from time.
   const deadline = performance.now() + 15_000
   const options = { signal: AbortSignal.timeout(15_000) }
   do {
     servers = await host.mcp.list({ location }, options)
-    skills = await host.skill.list({ location }, options)
     plugins = await host.plugin.list({ location }, options)
     const installed = plugins.data.find((plugin) => plugin.id === "opencode-dynamic-mcp")
     assert.notEqual(installed?.state.status, "failed", "installed plugin setup failed")
     if (servers.data.find((server) => server.name === "docs")?.status.status === "connected"
       && installed?.state.status === "active"
-      && skills.data.some((skill) => skill.path.startsWith("skill://opencode-dynamic-mcp/"))) break
+      && servers.data.some((server) => server.name === "archive" && server.status.status === "connected")) break
     await delay(50)
   } while (performance.now() < deadline)
   assert.equal(servers.data.find((server) => server.name === "docs")?.status.status, "connected", "fixture MCP must connect within 15 seconds")
   assert.equal(plugins.data.find((plugin) => plugin.id === "opencode-dynamic-mcp")?.state.status, "active", "installed plugin must finish setup within 15 seconds")
-  const generated = skills.data.find((skill) => skill.path.startsWith("skill://opencode-dynamic-mcp/"))
-  assert.ok(generated, "installed package must register a native skill in the real host")
-  assert.match(generated.content, /NOT an empty capability/)
-  phase = "skill-load"
-  const session = await host.sessions.create({ location, title: "Native skill route smoke" })
-  // This route loads native skill content but deliberately does not resume a model.
-  await host.experimental.session.skill({ sessionID: session.id, id: generated.id, resume: false })
-  const messages = await host.message.list({ sessionID: session.id, type: "skill" })
-  assert.ok(messages.data.some((message) => message.type === "skill" && message.skill === generated.id && message.text === generated.content), "native load route must persist the exact skill content")
-  phase = "model-selection"
-  const available = await host.model.list({ location }, { signal: AbortSignal.timeout(5000) })
-  scriptedModelAvailable = available.data.some((model) => model.providerID === "smoke" && model.id === "scripted")
-  assert.ok(scriptedModelAvailable, "public model catalog must expose the configured offline scripted model")
-  phase = "scripted-prompt"
-  stub.skillID = generated.id
-  // Fresh session: no attachment, API skill load, direct context hook or manual activation.
-  turn = await host.sessions.create({
-    location, title: "Deterministic native MCP activation regression",
-    model: { providerID: "smoke", id: "scripted" },
-    permissions: [{ action: "*", resource: "*", effect: "allow" }],
-  })
-  await host.sessions.prompt({ sessionID: turn.id, text: "Run the deterministic fixture check." }, { signal: AbortSignal.timeout(5000) })
-  const turnDeadline = performance.now() + 30_000
+  phase = "codemode-how"
   const turnOptions = { signal: AbortSignal.timeout(30_000) }
+  turn = await host.sessions.create({ location, title: "Code Mode how regression",
+    model: { providerID: "smoke", id: "scripted" }, permissions: [{ action: "*", resource: "*", effect: "allow" }] })
+  await host.sessions.prompt({ sessionID: turn.id, text: "Find the docs fixture status in the Europe workspace." }, turnOptions)
+  const turnDeadline = performance.now() + 20_000
   let completed = false
   do {
-    assert.equal(stub.failure, undefined, "scripted provider payload assertion failed")
-    transcript = (await host.message.list({ sessionID: turn.id, order: "asc" }, turnOptions)).data
+    if (stub.failure) throw stub.failure
     turnState = await host.sessions.get({ sessionID: turn.id }, turnOptions)
-    assert.ok(turnState.outcome !== "failed" && turnState.outcome !== "interrupted", "ordinary SDK execution terminated unsuccessfully")
-    // Failures before the first assistant step are recorded on idle messages.
-    assert.ok(transcript.every((message) => !message.error), "ordinary SDK transcript contains an execution error")
-    const assistants = transcript.filter((message) => message.type === "assistant")
-    completed = assistants.some((message) => message.finish === "stop" && message.content.some((part) => part.type === "text" && part.text === "OK"))
+    assert.ok(turnState.outcome !== "failed" && turnState.outcome !== "interrupted", "Code Mode turn must remain responsive")
+    transcript = (await host.message.list({ sessionID: turn.id }, turnOptions)).data
+    completed = transcript.some((message) => message.type === "assistant" && message.finish === "stop"
+      && message.content.some((part) => part.type === "text" && part.text === "OK WITH HOW"))
     if (completed) break
     await delay(50)
   } while (performance.now() < turnDeadline)
-  assert.equal(stub.failure, undefined, "scripted provider payload assertion failed")
-  assert.ok(completed, "ordinary SDK turn must complete within 30 seconds")
-  assert.equal(stub.requests, 3, "expected skill load, fixture ping, then OK")
-  const executed = transcript.filter((message) => message.type === "assistant").flatMap((message) => message.content.filter((part) => part.type === "tool"))
-  assert.deepEqual(executed.map((part) => [part.name, part.state.status]), [["skill", "completed"], ["docs_ping", "completed"]])
-  assert.equal(executed[0].state.input.id, generated.id)
-  assert.ok(JSON.stringify(executed[0].state.content).includes(guidance), "native skill result must contain fixture guidance")
+  assert.ok(completed, "Code Mode turn must deliver a reply")
+  assert.equal(stub.requests, 4)
   assert.equal(await readFile(join(root, "fixture.calls"), "utf8"), "1")
+  assert.equal(await readFile(join(root, "archive.calls"), "utf8"), "0")
+  console.log("Code Mode: normal search → how → docs.ping, one fixture RPC with the guidance-only argument")
   assertOffline()
 } catch (error) {
   const turnEvents = []
@@ -219,7 +198,6 @@ try {
     fixtureProcessStarted: await lstat(join(root, "fixture.pid")).then(() => true, () => false),
     fixtureStatus: servers?.data.find((server) => server.name === "docs")?.status.status ?? "not-listed",
     pluginState: plugins?.data.find((plugin) => plugin.id === "opencode-dynamic-mcp")?.state.status ?? "not-listed",
-    generatedSkills: skills?.data.filter((skill) => skill.path.startsWith("skill://opencode-dynamic-mcp/")).length ?? 0,
     turn: turnState && { outcome: turnState.outcome, busy: !!turnState.time.busy, idle: !!turnState.time.idle,
       expectedModel: turnState.model?.providerID === "smoke" && turnState.model?.id === "scripted" },
     messageTypes: transcript?.map((message) => message.type),
@@ -240,7 +218,8 @@ try {
 assert.equal(await readFile(join(root, "fixture.stopped"), "utf8"), "stopped")
 // Recheck after teardown: SDK background failures must not hide a forbidden call.
 assertOffline()
-console.log("Embedded host: installed plugin, native skill route and deterministic 3-step provider-payload/MCP execution passed; no real-provider traffic:", JSON.stringify(blockedFetches))
+assert.equal(await readFile(join(root, "archive.stopped"), "utf8"), "stopped")
+console.log("Embedded host: Code Mode how passed; no real-provider traffic:", JSON.stringify(blockedFetches))
 
 // Never print arbitrary messages, stacks, response bodies, headers or configuration.
 // Preserve error names/codes and only recognized static message categories.

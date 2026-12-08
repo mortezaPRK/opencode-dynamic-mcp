@@ -17,7 +17,10 @@ function registry(source, key = "id", promiseTools = false) {
     const editor = {
       list: () => [...entries.values()].map(read),
       get: (id) => read(entries.get(id)),
-      add: (entry) => entries.set(entry[key], { ...entry }),
+      add: (entry) => {
+        const id = promiseTools && !entry.id ? [entry.options?.namespace, entry.name].filter(Boolean).join("_") : entry[key]
+        entries.set(id, { ...entry, [key]: id })
+      },
       update: (id, update) => {
         if (!entries.has(id)) return
         const current = entries.get(id)
@@ -56,7 +59,7 @@ export const tool = (namespace, name = "lookup", options = {}) => ({
   execute: async () => ({ content: `${namespace} executed` }),
 })
 
-export async function host({ servers = ["docs"], tools = [tool("docs")], skills = [], version = "2.3.0", storage = new Map(), history = new Map(), skillExecute } = {}) {
+export async function host({ servers = ["docs"], tools = [tool("docs")], skills = [], version = "2.3.0", options = {}, storage = new Map(), history = new Map(), skillExecute } = {}) {
   const serverRecord = (server) => typeof server === "string"
     ? { name: server, status: { status: "connected" }, config: { type: "remote", url: "https://example.test" } }
     : server
@@ -124,6 +127,7 @@ export async function host({ servers = ["docs"], tools = [tool("docs")], skills 
   const ctx = {
     app: { name: "opencode", version, channel: "stable" },
     location: { directory: "/workspace" },
+    options,
     storage: {
       get: async (key) => structuredClone(storage.get(key)),
       set: async (key, value) => { storage.set(key, structuredClone(value)) },

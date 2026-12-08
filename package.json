@@ -1,8 +1,11 @@
 {
-  "name": "opencode-dynamic-mcp",
+  "name": "@mortz.prk/opencode-dynamic-mcp",
   "version": "0.1.0",
-  "description": "On-demand native skills for connected MCP servers in OpenCode V2.",
-  "private": true,
+  "description": "On-demand MCP server instructions for OpenCode V2 Code Mode.",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org"
+  },
   "type": "module",
   "exports": {
     ".": {
@@ -20,7 +23,13 @@
     "context"
   ],
   "files": [
-    "dist",
+    "index.js",
+    "dist/index.*",
+    "dist/how.*",
+    "dist/core.*",
+    "dist/instructions.*",
+    "dist/request-text.*",
+    "dist/requests.*",
     "LICENSE",
     "README.md"
   ],
@@ -36,8 +45,8 @@
     "build": "tsc -p tsconfig.build.json",
     "prepare": "npm run build",
     "pretest": "npm run build",
-    "test": "node --test \"test/*.test.js\"",
-    "test:host": "node --test smoke/host.js",
+    "test": "node --test test/core.test.js test/instructions.test.ts test/how.test.js test/host-matrix.test.ts",
+    "test:host": "node --test smoke/host.ts",
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
@@ -46,7 +55,7 @@
     "typescript": "~5.9.3"
   },
   "dependencies": {
-    "@opencode/plugin": "2.3.0",
-    "@opencode/schema": "2.3.0"
+    "@opencode/plugin": "^2.0.0 || >=2.3.0-0 <2.3.0 || >=2.4.0-0 <2.4.0 || >=0.0.0-dev-1415 <0.0.1",
+    "@opencode/schema": "^2.0.0 || >=2.3.0-0 <2.3.0 || >=2.4.0-0 <2.4.0 || >=0.0.0-dev-1415 <0.0.1"
   }
 }

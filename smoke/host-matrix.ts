@@ -2,7 +2,7 @@
 import { readFileSync } from "node:fs"
 import { pathToFileURL } from "node:url"
 
-export const supportedFloor = "2.2.6"
+export const supportedFloor = "2.3.0"
 
 export function isHistoricalProbe(version: string) {
   return /^2\.\d+\.\d+$/.test(version) && version.localeCompare(supportedFloor, "en", { numeric: true }) < 0

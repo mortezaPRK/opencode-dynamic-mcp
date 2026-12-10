@@ -21,7 +21,7 @@ export function summarizeHosts(hosts: readonly string[], outcome: (version: stri
       return `| ${version} | ${result === "success" ? "Pass" : result === "failure" ? "Fail" : "Not verified"} |`
     }),
     "",
-    "A pass means the packed plugin completed Code Mode search → how → MCP execution in an isolated host.",
+    "A pass means the packed plugin kept closed MCP tools hidden, activated a server through its skill, and completed one MCP call in an isolated host.",
   ].join("\n")
 }
 

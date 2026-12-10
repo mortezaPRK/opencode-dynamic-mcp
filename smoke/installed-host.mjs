@@ -156,9 +156,9 @@ try {
   } while (performance.now() < deadline)
   assert.equal(servers.data.find((server) => server.name === "docs")?.status.status, "connected", "fixture MCP must connect within 15 seconds")
   assert.equal(plugins.data.find((plugin) => plugin.id === "opencode-dynamic-mcp")?.state.status, "active", "installed plugin must finish setup within 15 seconds")
-  phase = "codemode-how"
+  phase = "skill-gate"
   const turnOptions = { signal: AbortSignal.timeout(30_000) }
-  turn = await host.sessions.create({ location, title: "Code Mode how regression",
+  turn = await host.sessions.create({ location, title: "MCP skill gate regression",
     model: { providerID: "smoke", id: "scripted" }, permissions: [{ action: "*", resource: "*", effect: "allow" }] })
   await host.sessions.prompt({ sessionID: turn.id, text: "Find the docs fixture status in the Europe workspace." }, turnOptions)
   const turnDeadline = performance.now() + 20_000
@@ -169,15 +169,15 @@ try {
     assert.ok(turnState.outcome !== "failed" && turnState.outcome !== "interrupted", "Code Mode turn must remain responsive")
     transcript = (await host.message.list({ sessionID: turn.id }, turnOptions)).data
     completed = transcript.some((message) => message.type === "assistant" && message.finish === "stop"
-      && message.content.some((part) => part.type === "text" && part.text === "OK WITH HOW"))
+      && message.content.some((part) => part.type === "text" && part.text === "OK WITH GATE"))
     if (completed) break
     await delay(50)
   } while (performance.now() < turnDeadline)
-  assert.ok(completed, "Code Mode turn must deliver a reply")
-  assert.equal(stub.requests, 4)
+  assert.ok(completed, "skill gate turn must deliver a reply")
+  assert.equal(stub.requests, 3)
   assert.equal(await readFile(join(root, "fixture.calls"), "utf8"), "1")
   assert.equal(await readFile(join(root, "archive.calls"), "utf8"), "0")
-  console.log("Code Mode: normal search → how → docs.ping, one fixture RPC with the guidance-only argument")
+  console.log("Skill gate: closed tools stay hidden → skill load → docs_ping, one fixture RPC with the guidance-only argument")
   assertOffline()
 } catch (error) {
   const turnEvents = []
@@ -219,7 +219,7 @@ assert.equal(await readFile(join(root, "fixture.stopped"), "utf8"), "stopped")
 // Recheck after teardown: SDK background failures must not hide a forbidden call.
 assertOffline()
 assert.equal(await readFile(join(root, "archive.stopped"), "utf8"), "stopped")
-console.log("Embedded host: Code Mode how passed; no real-provider traffic:", JSON.stringify(blockedFetches))
+console.log("Embedded host: MCP skill gate passed; no real-provider traffic:", JSON.stringify(blockedFetches))
 
 // Never print arbitrary messages, stacks, response bodies, headers or configuration.
 // Preserve error names/codes and only recognized static message categories.

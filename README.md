@@ -1,6 +1,9 @@
 # OpenCode Dynamic MCP
 
-Read MCP server instructions on demand without changing Code Mode routing.
+Keep MCP out of the default context. Every connected MCP server is routed natively
+and published as a per-session skill, so tool definitions and server instructions
+enter a request only after that skill is loaded.
+
 See the [OpenCode compatibility results](https://github.com/mortezaPRK/opencode-dynamic-mcp/actions/workflows/host-smoke.yml)
 for the oldest passing stable version, any gaps, and dev-build results.
 
@@ -26,19 +29,34 @@ try it.
 
 ## Use
 
-Use normal Code Mode `search(...)` to discover tools. If you need a server's
-usage instructions, look them up before building the tool call:
+Nothing to configure. For every connected MCP server the plugin sets
+`codemode = false` on the server and registers a `<server> MCP` skill.
 
-```js
-return await tools.dynamic_mcp.how({ server: "github" })
-```
+- The server's Code Mode namespace row and its tool list never enter the catalog.
+  Its tools are native and stay out of the request until the skill is loaded.
+- A closed server refuses execution with
+  `Load skill <id> successfully with current instructions before using <server>.`
+- The skill's description is one bounded line summarising the server's tools. Its
+  content holds the current server instructions plus the native tool IDs for
+  models that prefer them.
+- Loading the skill activates that server for the calling session only, bound to
+  the exact instruction revision. If the server's guidance changes, execution is
+  closed again until the skill is loaded with the new body. A server that is
+  still initializing refuses the load instead of reporting an empty capability.
+- Activation survives restarts: it is rebuilt from the session's own skill
+  records and persisted per session, but a fresh authoritative context update is
+  still required before execution.
+- `opencode_list_mcp_resources` and `opencode_read_mcp_resource` are guarded the
+  same way; an omitted `server` scope checks every configured server.
+- When a request's Code Mode baseline still contains a managed namespace row, or
+  its catalog evidence is unreadable, the plugin refuses to dispatch that request
+  with a routing-conflict error instead of running with a contaminated baseline.
+  A conflicting routing override cannot be repaired inside the same session;
+  start a fresh one.
 
-Then call `tools.github.*` normally. `how` doesn't connect or unlock servers.
-It returns only the requested server's guidance from the calling session,
-subject to the `dynamic_mcp_how` permission for that server. Long MCP guidance
-is kept out of the initial prompt when its format is recognized. Code Mode's
-namespace rows and search results are unchanged, and `how` results stay in
-conversation history like any tool result. Unknown formats are left intact.
+Requirements: stable OpenCode 2.x >= 2.3.0, or a `0.0.0-dev-*` build. Unknown,
+prerelease and older versions are rejected at startup instead of being
+half-applied.
 
 ## Development
 
@@ -54,15 +72,16 @@ V2 SDK in `>=2.0.0 <3.0.0`, the pinned Rune dev build `0.0.0-dev-1415`, and the
 current npm `dev` release. It runs on pull requests, pushes to `main`, daily,
 and on demand. The run's **Compatibility summary** reports the oldest passing
 stable release and the lowest release with no gaps up through the newest tested
-stable. **2.2.6 is the current verified floor.** Older releases still run as
-non-blocking compatibility probes, and their real results appear in the same
+stable. **2.3.0 is the current verified floor**; older releases still run as
+non-blocking compatibility probes and their real results appear in the same
 summary. Supported stable and dev failures still fail CI. A failure can also be
 an SDK or test-harness limitation; open the corresponding job for details.
 
 Host smoke installs the packed plugin into an isolated OpenCode host. A scripted
-provider checks normal `search` → `how` → MCP execution alongside an unrelated
-server. It requires Node 24 and public npm access, but no provider credentials
-or managed OpenCode config. Select a different host with, for example,
+provider checks that a closed MCP server is hidden, that loading its skill
+activates it for that session, and that an unrelated server stays untouched. It
+requires Node 24 and public npm access, but no provider credentials or managed
+OpenCode config. Select a different host with, for example,
 `OPENCODE_HOST_VERSION=2.4.6 npm run test:host`.
 
 ## npm release

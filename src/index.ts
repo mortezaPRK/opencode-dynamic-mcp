@@ -6,6 +6,8 @@ import type { SessionRequest, SessionContext } from "@opencode/plugin/promise/se
 import { field, prepareInstructions, text } from "./requests.ts"
 import { catalogSignature, generatedSkill, nativeRouting, type ManagedServer } from "./catalog.ts"
 import { matchesSnapshot, readOwnedRevision } from "./skill-proof.ts"
+import { skillServers } from "./skill-servers.ts"
+import { homedir } from "node:os"
 
 const resourceHelper = (id: string) => id === "opencode_list_mcp_resources" || id === "opencode_read_mcp_resource"
 
@@ -31,7 +33,29 @@ export default Plugin.define({
     const deleted = new Set<string>()
     try {
     const configured = new Set<string>()
+    // MCP servers declared in global skills' frontmatter: registered disabled, connected when a skill loads.
+    const idleMinutes = Number(ctx.options?.idleMinutes ?? 15)
+    const skillMcp = skillServers(ctx, {
+      env: process.env, home: homedir(),
+      idleMs: Number.isFinite(idleMinutes) && idleMinutes > 0 ? idleMinutes * 60_000 : 0,
+      grants: { load: (id) => durable.grants(id), save: (id, skills) => durable.saveGrants(id, skills) },
+    })
+    await skillMcp.scan()
+    const skillConnected = new Set<string>()
+    const skillOwnership = new Map<string, string>()
+    const skillGuidance = new Map<string, Map<string, string>>()
+    const prepare = async (sessionID: string) => { await state(sessionID); await skillMcp.load(sessionID) }
+    const openSkill = (sessionID: string, name: string) =>
+      !deleted.has(sessionID) && !disposed && eventsHealthy && skillMcp.allows(sessionID, name)
+    const skillDenial = (name: string) =>
+      `MCP server ${name} is available only after loading skill ${skillMcp.ownersOf(name).join(" or ")}.`
+    const denySkill = (name: string): never => { throw new Tool.Error({ message: skillDenial(name) }) }
+    // One check for both kinds of server: managed (per-server skill) and skill-declared.
+    const open = (sessionID: string, name: string) => skillMcp.owned(name) ? openSkill(sessionID, name) : allowed(sessionID, name)
+    const denial = (name: string) => skillMcp.owned(name) ? skillDenial(name)
+      : `Load skill ${skillId(name)} successfully with current instructions before using ${name}.`
     registrations.push(await ctx.mcp.transform((editor) => {
+      skillMcp.apply(editor)
       for (const [name] of editor.list()) {
         configured.add(name)
         // The MCP producer propagates this option BEFORE Tool.snapshot().
@@ -108,7 +132,9 @@ export default Plugin.define({
         // Runtime connect() can override persisted disabled:true. Configuration
         // is recognition evidence only; final connected status owns gating.
         for (const server of inventory) configured.add(server.name)
-        const connected = inventory.filter((server) => server.status.status === "connected")
+        const connected = inventory.filter((server) => server.status.status === "connected" && !skillMcp.owned(server.name))
+        skillConnected.clear()
+        for (const server of inventory) if (server.status.status === "connected" && skillMcp.owned(server.name)) skillConnected.add(server.name)
         const namespaces = new Set<string>()
         for (const { name } of connected) {
           const namespace = serverNamespace(name)
@@ -147,6 +173,10 @@ export default Plugin.define({
           server.tools = catalog.map(({ id, name, description }) => ({ id, name, description }))
           for (const tool of catalog) ownership.set(tool.id, name)
         }
+        skillOwnership.clear()
+        for (const name of skillConnected) for (const tool of tools) {
+          if (tool.id !== "skill" && !resourceHelper(tool.id) && tool.options?.namespace === serverNamespace(name)) skillOwnership.set(tool.id, name)
+        }
         if (previousCatalog !== JSON.stringify([...servers].map(([name, server]) => [name, server.tools]))) await ctx.skill.reload()
         if (skillsRegistered) await validateSkills()
       }).catch((error: unknown) => {
@@ -160,19 +190,22 @@ export default Plugin.define({
       throw new Tool.Error({ message: `Load skill ${skillId(name)} successfully with current instructions before using ${name}.` })
     }
     const guardResources = async (sessionID: string, input: unknown) => {
-      await state(sessionID)
+      await prepare(sessionID)
       await refresh()
       const scope = field(input, "server")
       // An omitted (or invalid) scope can reach every currently connected server.
       const targets = typeof scope === "string" && scope ? [scope]
-        : [...servers.keys()]
-      for (const name of targets) if (configured.has(name) && !allowed(sessionID, name)) deny(name)
+        : [...servers.keys(), ...skillConnected]
+      for (const name of targets) if (configured.has(name) && !open(sessionID, name)) {
+        if (skillMcp.owned(name)) denySkill(name)
+        deny(name)
+      }
     }
     // Stock MCP/resource executors assert permission internally before RPC.
     // Deny only, including late producer snapshots; never upgrade ask or deny.
     registrations.push(await ctx.permission.hook("evaluate", async (event) => {
       if (event.effect === "deny" || event.source?.type !== "tool") return
-      await state(event.sessionID)
+      await prepare(event.sessionID)
       await refresh()
       let targets: string[]
       if (event.action === "opencode_list_mcp_resources") {
@@ -188,10 +221,10 @@ export default Plugin.define({
           return
         }
       }
-      const closed = targets.find((name) => configured.has(name) && !allowed(event.sessionID, name))
+      const closed = targets.find((name) => configured.has(name) && !open(event.sessionID, name))
       if (closed) {
         event.effect = "deny"
-        event.message = `Load skill ${skillId(closed)} successfully with current instructions before using ${closed}.`
+        event.message = denial(closed)
       }
     }))
     const ownership = new Map<string, string>()
@@ -203,7 +236,15 @@ export default Plugin.define({
           draft.execute = async (input, context) => {
             const id = field(input, "id")
             const name = typeof id === "string" ? ownedSkillName(id) : undefined
-            if (!name) return execute(input, context)
+            if (!name) {
+              const result = await execute(input, context)
+              if (typeof id !== "string" || deleted.has(context.sessionID) || disposed) return result
+              const note = await skillMcp.activate(context.sessionID, id)
+              if (!note) return result
+              await refresh()
+              return { ...result, content: typeof result.content === "string" ? `${result.content}\n\n${note}`
+                : [...result.content ?? [], { type: "text" as const, text: note }] }
+            }
             const session = await state(context.sessionID)
             await refresh()
             const server = servers.get(name)
@@ -228,6 +269,21 @@ export default Plugin.define({
           draft.execute = async (input, context) => {
             await guardResources(context.sessionID, input)
             return execute(input, context)
+          }
+        })
+      }
+      for (const tool of tools) {
+        if (tool.id === "skill" || resourceHelper(tool.id)) continue
+        const name = skillMcp.names().find((candidate) => tool.options?.namespace === serverNamespace(candidate))
+        if (!name) continue
+        editor.update(tool.id, (draft) => {
+          const execute = draft.execute
+          draft.options = { ...draft.options, codemode: false }
+          draft.execute = async (input, context) => {
+            await skillMcp.load(context.sessionID)
+            if (!openSkill(context.sessionID, name)) denySkill(name)
+            skillMcp.begin(name)
+            try { return await execute(input, context) } finally { skillMcp.end(name) }
           }
         })
       }
@@ -282,6 +338,11 @@ export default Plugin.define({
       }
       const name = ownership.get(event.tool)
       if (name && (!servers.get(name)?.tools.some((tool) => tool.id === event.tool) || !allowed(event.sessionID, name))) deny(name)
+      const declared = skillOwnership.get(event.tool)
+      if (declared) {
+        await skillMcp.load(event.sessionID)
+        if (!openSkill(event.sessionID, declared)) denySkill(declared)
+      }
       if (resourceHelper(event.tool)) await guardResources(event.sessionID, event.input)
     }))
     // History/API events have no ordering provenance against a Tool completion.
@@ -320,6 +381,7 @@ export default Plugin.define({
       const session = await state(event.sessionID)
       session.known = false
       session.eligible = new Set()
+      await skillMcp.ensure(event.sessionID)
       await refresh()
       // Use the ORIGINAL request inventory before hiding closed tools. Missing
       // tools reflect this request's permissions, not global server removal.
@@ -348,10 +410,24 @@ export default Plugin.define({
         await ctx.skill.reload()
         await validateSkills()
       }
-      if (!deleted.has(event.sessionID) && session.known
-        && await restoreHistory(ctx, event.sessionID, (id, content) => seed(event.sessionID, session, id, content))
-        && !deleted.has(event.sessionID))
-        await durable.saveActivation(event.sessionID, session.activation)
+      if (!deleted.has(event.sessionID) && session.known) {
+        const historical: string[] = []
+        const seeded = await restoreHistory(ctx, event.sessionID, (id, content) => {
+          historical.push(id)
+          return seed(event.sessionID, session, id, content)
+        })
+        if (seeded && !deleted.has(event.sessionID)) await durable.saveActivation(event.sessionID, session.activation)
+        // Forks and user-attached skills: grant their servers; they connect for the next request.
+        let granted = false
+        for (const id of historical) if (!deleted.has(event.sessionID)) granted = await skillMcp.grant(event.sessionID, id) || granted
+        if (granted) void skillMcp.ensure(event.sessionID).catch(() => {})
+      }
+      const guidance = new Map<string, string>()
+      if (snapshot.status === "known") for (const name of skillConnected) {
+        const body = snapshot.servers.get(name)
+        if (body?.trim() && openSkill(event.sessionID, name)) guidance.set(name, body)
+      }
+      skillGuidance.set(event.sessionID, guidance)
       event.system = prepared.system
       event.messages = prepared.messages
       suppress(event, session)
@@ -377,6 +453,10 @@ export default Plugin.define({
         && (!("tools" in event) || servers.get(name)!.tools.some((tool) => Object.hasOwn(event.tools, tool.id))))
       if (active.length) event.system.push({ type: "text", text: active.map((name) =>
         `<loaded_mcp_skill name="${skillId(name)}">\n${nativeRouting(name, servers.get(name)!)}\n\n${session.guidance.get(name)!.body}\n</loaded_mcp_skill>`).join("\n") })
+      if ("tools" in event) for (const [id, name] of skillOwnership) if (!openSkill(event.sessionID, name)) delete event.tools[id]
+      const declared = [...skillGuidance.get(event.sessionID) ?? []].filter(([name]) => openSkill(event.sessionID, name))
+      if (declared.length) event.system.push({ type: "text", text: declared.map(([name, body]) =>
+        `<loaded_mcp_skill name="${skillId(name)}">\nInstructions for MCP server ${name}. Call its tools directly, not inside execute.\n\n${body}\n</loaded_mcp_skill>`).join("\n") })
     }
     for (const hook of ["compaction", "generate", "title"] as const) {
       registrations.push(await ctx.session.hook(hook, async (event) => {
@@ -394,20 +474,39 @@ export default Plugin.define({
         }
       }))
     }
+    // Reconnect a session's skill servers when it gets new input, before its first request is built.
+    try {
+      registrations.push(await ctx.session.hook("prompt", async (event) => {
+        if (!disposed && !deleted.has(event.sessionID)) await skillMcp.ensure(event.sessionID)
+      }))
+    } catch { /* Hosts without the prompt hook reconnect in the context hook instead. */ }
+    const idleMs = Number.isFinite(idleMinutes) && idleMinutes > 0 ? idleMinutes * 60_000 : 0
+    if (idleMs) {
+      const sweep = setInterval(() => { void skillMcp.sweep().then(() => refresh()).catch(() => {}) },
+        Math.max(10, Math.min(60_000, Math.floor(idleMs / 2))))
+      sweep.unref?.()
+      registrations.push({ dispose: async () => { clearInterval(sweep) } })
+    }
     const controller = new AbortController()
     const events = (async () => {
-      for await (const event of ctx.event.subscribe({ types: ["session.deleted", "session.skill.activated", "mcp.status.changed", "config.updated"], signal: controller.signal })) {
+      for await (const event of ctx.event.subscribe({ types: ["session.deleted", "session.skill.activated", "mcp.status.changed", "config.updated", "skill.updated"], signal: controller.signal })) {
         if (disposed) break
         if (event.type === "session.deleted") {
           const id = event.data.sessionID
           deleted.add(id)
           sessions.delete(id)
           loads.delete(id)
+          skillMcp.remove(id)
+          skillGuidance.delete(id)
           await durable.removeSession(id)
         } else if (event.type === "session.skill.activated") {
           const { sessionID, id, text } = event.data
           const session = await state(sessionID)
           if (seed(sessionID, session, id, text)) await durable.saveActivation(sessionID, session.activation)
+          if (!deleted.has(sessionID)) void skillMcp.activate(sessionID, id).then(() => refresh()).catch(() => {})
+        } else if (event.type === "skill.updated") {
+          if (await skillMcp.scan()) await ctx.mcp.reload()
+          await refresh()
         } else await refresh()
       }
     })()

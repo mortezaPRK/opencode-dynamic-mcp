@@ -31,7 +31,9 @@
     "dist/lifecycle.*",
     "dist/request-text.*",
     "dist/requests.*",
+    "dist/skill-mcp.*",
     "dist/skill-proof.*",
+    "dist/skill-servers.*",
     "LICENSE",
     "README.md"
   ],
@@ -47,7 +49,7 @@
     "build": "tsc -p tsconfig.build.json",
     "prepare": "npm run build",
     "pretest": "npm run build",
-    "test": "node --test test/core.test.js test/instructions.test.ts test/plugin.test.js test/lifecycle.test.js test/host-matrix.test.ts",
+    "test": "node --test test/core.test.js test/instructions.test.ts test/plugin.test.js test/lifecycle.test.js test/host-matrix.test.ts test/skill-mcp.test.ts test/skill-servers.test.js",
     "test:host": "node --test smoke/host.ts",
     "typecheck": "tsc --noEmit"
   },

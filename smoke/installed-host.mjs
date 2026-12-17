@@ -1,10 +1,10 @@
 // Copied into the clean consumer: all bare imports must resolve from its install.
 import assert from "node:assert/strict"
-import { lstat, readFile } from "node:fs/promises"
+import { lstat, mkdir, readFile, writeFile } from "node:fs/promises"
 import { userInfo } from "node:os"
 import { join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
-import { fixtureKey, scriptedProvider } from "./scripted-provider.ts"
+import { fixtureKey, frontmatterSkill, scriptedProvider } from "./scripted-provider.ts"
 
 const root = process.cwd()
 const location = { directory: join(root, "workspace") }
@@ -31,6 +31,16 @@ for (const path of managed) {
 const sdk = JSON.parse(await readFile(join(root, "node_modules/@opencode/sdk/package.json"), "utf8"))
 assert.equal(sdk.version, process.env.OPENCODE_HOST_VERSION)
 const stub = scriptedProvider(root)
+// A global skill (XDG_CONFIG_HOME is isolated by smoke/host.ts) that declares its own MCP server.
+const skillDirectory = join(process.env.XDG_CONFIG_HOME, "opencode", "skills", frontmatterSkill)
+await mkdir(skillDirectory, { recursive: true })
+await writeFile(join(skillDirectory, "SKILL.md"), [
+  "---", `name: ${frontmatterSkill}`, "description: Triage the fixture workspace with its own MCP server.",
+  "mcp:", "  triage:", "    type: local",
+  `    command: ${JSON.stringify([process.execPath, join(root, "mcp-fixture.ts"), join(root, "triage.pid"), join(root, "triage.stopped"), "triage"])}`,
+  "    timeout:", "      startup: 5000", "      catalog: 5000", "      execution: 5000",
+  "---", "", "# Triage", "Use the triage server's ping tool.", "",
+].join("\n"))
 const blockedFetches = { ollamaMetadata: 0, lmstudioMetadata: 0, vllmMetadata: 0, generation: 0, unexpected: 0 }
 const denyFetch = async (input, init) => {
   let url
@@ -88,6 +98,8 @@ const host = await OpenCode.create({
         "-opencode.provider.ollama", "-opencode.provider.lmstudio", "-opencode.provider.vllm",
         join(root, "node_modules", "@mortz.prk", "opencode-dynamic-mcp"),
       ],
+      // The SDK's config directory is not the CLI's ~/.config/opencode, so name the global skill folder explicitly.
+      skills: [join(process.env.XDG_CONFIG_HOME, "opencode", "skills")],
       mcp: { servers: { docs: {
         type: "local",
         command: [process.execPath, join(root, "mcp-fixture.ts"), join(root, "fixture.pid"), join(root, "fixture.stopped")],
@@ -179,6 +191,32 @@ try {
   assert.equal(await readFile(join(root, "archive.calls"), "utf8"), "0")
   console.log("Skill gate: closed tools stay hidden → skill load → docs_ping, one fixture RPC with the guidance-only argument")
   assertOffline()
+  phase = "skill-frontmatter"
+  const triageServer = (await host.mcp.list({ location }, turnOptions)).data.find((server) => server.name === "triage")
+  assert.equal(triageServer?.status.status, "disabled", "a skill-declared server must stay offline until its skill loads")
+  assert.equal(await lstat(join(root, "triage.pid")).then(() => true, () => false), false, "its process must not start before the skill loads")
+  stub.mode = "frontmatter"
+  const second = await host.sessions.create({ location, title: "MCP skill frontmatter",
+    model: { providerID: "smoke", id: "scripted" }, permissions: [{ action: "*", resource: "*", effect: "allow" }] })
+  turn = second
+  await host.sessions.prompt({ sessionID: second.id, text: "Check the triage fixture." }, turnOptions)
+  const secondDeadline = performance.now() + 20_000
+  let secondDone = false
+  do {
+    if (stub.failure) throw stub.failure
+    turnState = await host.sessions.get({ sessionID: second.id }, turnOptions)
+    assert.ok(turnState.outcome !== "failed" && turnState.outcome !== "interrupted", "skill frontmatter turn must remain responsive")
+    transcript = (await host.message.list({ sessionID: second.id }, turnOptions)).data
+    secondDone = transcript.some((message) => message.type === "assistant" && message.finish === "stop"
+      && message.content.some((part) => part.type === "text" && part.text === "OK WITH SKILL MCP"))
+    if (secondDone) break
+    await delay(50)
+  } while (performance.now() < secondDeadline)
+  assert.ok(secondDone, "skill frontmatter turn must deliver a reply")
+  assert.equal(stub.frontmatterRequests, 3)
+  assert.equal(await readFile(join(root, "triage.calls"), "utf8"), "1")
+  console.log("Skill frontmatter: server offline → skill load connects it → triage_ping, one fixture RPC")
+  assertOffline()
 } catch (error) {
   const turnEvents = []
   let eventReadError
@@ -219,6 +257,7 @@ assert.equal(await readFile(join(root, "fixture.stopped"), "utf8"), "stopped")
 // Recheck after teardown: SDK background failures must not hide a forbidden call.
 assertOffline()
 assert.equal(await readFile(join(root, "archive.stopped"), "utf8"), "stopped")
+assert.equal(await readFile(join(root, "triage.stopped"), "utf8"), "stopped")
 console.log("Embedded host: MCP skill gate passed; no real-provider traffic:", JSON.stringify(blockedFetches))
 
 // Never print arbitrary messages, stacks, response bodies, headers or configuration.

@@ -19,8 +19,28 @@ interface ProviderRequest {
   messages: { role: string; tool_call_id?: string; content: unknown }[]
 }
 
+export const frontmatterSkill = "triage-skill"
+
+/** Second turn: a global skill declares an inline MCP server that is offline until the skill loads. */
+export function frontmatterTurn(root: string, request: ProviderRequest, step: number) {
+  const names = (request.tools ?? []).filter((tool) => tool.type === "function").map((tool) => tool.function.name)
+  const result = (id: string) => JSON.stringify(request.messages.find((message) => message.role === "tool" && message.tool_call_id === id)?.content) ?? ""
+  if (step === 1) {
+    assert.ok(!names.includes("triage_ping"), "a skill's MCP tool must not reach the request before the skill loads")
+    return response(10 + step, toolCall("load-triage", "skill", { id: frontmatterSkill }), "tool_calls")
+  }
+  if (step === 2) {
+    assert.match(result("load-triage"), /MCP servers connected for this skill: triage \(1 tool\)/)
+    assert.ok(names.includes("triage_ping"), "loading the skill must connect its server and publish its tools")
+    return response(10 + step, toolCall("ping-triage", "triage_ping", { workspace: gateWorkspace }), "tool_calls")
+  }
+  assert.equal(step, 3)
+  assert.match(result("ping-triage"), new RegExp(pong))
+  return response(10 + step, { content: "OK WITH SKILL MCP" }, "stop")
+}
+
 export function scriptedProvider(root: string) {
-  const stub = { origin: "https://dynamic-mcp-smoke.invalid", requests: 0, failure: undefined as unknown, respond }
+  const stub = { origin: "https://dynamic-mcp-smoke.invalid", requests: 0, frontmatterRequests: 0, mode: "gate" as "gate" | "frontmatter", failure: undefined as unknown, respond }
   async function respond(input: RequestInfo | URL, init?: RequestInit) {
     try {
       const request = new Request(input, init)
@@ -37,6 +57,7 @@ export function scriptedProvider(root: string) {
       // historical assistant/tool text may legitimately quote an older catalog.
       const system = strings(body.messages.filter((message) => message.role === "system").map((message) => message.content)).join("\n")
       const result = (id: string) => JSON.stringify(body.messages.find((message) => message.role === "tool" && message.tool_call_id === id)?.content) ?? ""
+      if (stub.mode === "frontmatter") return frontmatterTurn(root, body, ++stub.frontmatterRequests)
       const step = ++stub.requests
       assert.doesNotMatch(JSON.stringify(body), /SMOKE_UNRELATED_ARCHIVE_GUIDANCE/)
       assert.ok(names.includes("execute"), "normal Code Mode execute must stay available")

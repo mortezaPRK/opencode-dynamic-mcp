@@ -54,6 +54,45 @@ Nothing to configure. For every connected MCP server the plugin sets
   A conflicting routing override cannot be repaired inside the same session;
   start a fresh one.
 
+## Declare MCP servers in a skill
+
+A skill can bring its own MCP servers. They stay offline, with no process, tools
+or instructions, until a session loads that skill. Then they connect and open for
+that session only.
+
+Add an `mcp` block to the skill's frontmatter. Each entry uses the same fields as
+`mcp.servers` in `opencode.json`:
+
+```yaml
+---
+name: incident-triage
+description: Triage production incidents using Honeycomb and Slack.
+mcp:
+  honeycomb:
+    type: remote
+    url: https://mcp.honeycomb.io/mcp
+  slack:
+    type: local
+    command: [npx, -y, slack-mcp-server]
+    environment:
+      SLACK_TOKEN: "{env:SLACK_TOKEN}"
+---
+```
+
+- Only global skills, in `~/.config/opencode/skills` (or `$XDG_CONFIG_HOME/opencode/skills`),
+  can declare servers. A project skill's `mcp` block is ignored, and loading it says so.
+- Keep secrets in environment variables. `{env:NAME}` is replaced when the skill is read,
+  and a missing variable keeps that skill's servers offline.
+- `disabled` and `codemode` are managed by the plugin. Don't set them.
+- Two skills may declare the same server with the same config and share one connection.
+  Different configs under one name, or a name that matches a server in `opencode.json`,
+  block the skill's servers and the skill load explains why.
+- The skill load reports which servers connected, failed or need authorization.
+- A server disconnects after 15 idle minutes and reconnects on the session's next request.
+  Change this with the `idleMinutes` plugin option. `0` keeps servers connected.
+
+Servers in `opencode.json` keep working as described above: each gets a `<server> MCP` skill.
+
 Requirements: stable OpenCode 2.x >= 2.3.0, or a `0.0.0-dev-*` build. Unknown,
 prerelease and older versions are rejected at startup instead of being
 half-applied.
@@ -79,7 +118,9 @@ an SDK or test-harness limitation; open the corresponding job for details.
 
 Host smoke installs the packed plugin into an isolated OpenCode host. A scripted
 provider checks that a closed MCP server is hidden, that loading its skill
-activates it for that session, and that an unrelated server stays untouched. It
+activates it for that session, and that an unrelated server stays untouched. A
+second turn checks that a server declared in a global skill stays offline until
+the skill loads, then connects and answers one call. It
 requires Node 24 and public npm access, but no provider credentials or managed
 OpenCode config. Select a different host with, for example,
 `OPENCODE_HOST_VERSION=2.4.6 npm run test:host`.

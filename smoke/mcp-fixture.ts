@@ -5,7 +5,7 @@ import { dirname, join } from "node:path"
 import { gateGuidance, gateWorkspace, pong } from "./scripted-provider.ts"
 
 const [pidFile, stoppedFile, mode] = process.argv.slice(2)
-const callsFile = join(dirname(pidFile), mode === "archive" ? "archive.calls" : "fixture.calls")
+const callsFile = join(dirname(pidFile), mode === "archive" ? "archive.calls" : mode === "triage" ? "triage.calls" : "fixture.calls")
 let calls = 0
 writeFileSync(pidFile, String(process.pid))
 writeFileSync(callsFile, "0")

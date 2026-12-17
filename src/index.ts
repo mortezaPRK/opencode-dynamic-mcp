@@ -13,14 +13,16 @@ const resourceHelper = (id: string) => id === "opencode_list_mcp_resources" || i
 export default Plugin.define({
   id: "opencode-dynamic-mcp",
   async setup(ctx) {
-    // Unknown/dev/prerelease versions are deliberately not treated as proof of
+    // Unknown and prerelease versions are deliberately not treated as proof of
     // the epoch-filtered instruction-notice contract introduced in 2.3.0.
+    // Dev builds (0.0.0-dev-N) track main, which already carries that contract.
     const version = ctx.app?.version
     const stable = typeof version === "string"
       ? /^2\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.exec(version)
       : null
-    if (!stable || Number(stable[1]) < 3) {
-      throw new Error(`opencode-dynamic-mcp requires stable OpenCode 2.x >=2.3.0; received ${JSON.stringify(version)}.`)
+    const dev = typeof version === "string" && /^0\.0\.0-dev-[1-9]\d*$/.test(version)
+    if (!dev && (!stable || Number(stable[1]) < 3)) {
+      throw new Error(`opencode-dynamic-mcp requires stable OpenCode 2.x >=2.3.0 or a 0.0.0-dev build; received ${JSON.stringify(version)}.`)
     }
     const registrations: { dispose(): Promise<void> }[] = []
     const durable = persistence(ctx.storage)

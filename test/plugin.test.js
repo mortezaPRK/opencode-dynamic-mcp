@@ -216,11 +216,12 @@ test("resource helpers require exact activation and omitted scope checks every c
 })
 
 test("startup diagnoses unsupported or unverifiable host versions instead of staying pending", async () => {
-  for (const version of ["1.99.0", "2.0.0", "2.2.7", "3.0.0", "12.3.0", "2.3.0-beta.1", "dev", "v2.3.0", "2.03.0", ""]) {
-    await assert.rejects(host({ version }), /requires stable OpenCode 2.x >=2.3.0/)
+  for (const version of ["1.99.0", "2.0.0", "2.2.7", "3.0.0", "12.3.0", "2.3.0-beta.1", "dev", "v2.3.0", "2.03.0", "",
+    "0.0.0-dev", "0.0.0-dev-", "0.0.0-dev-0", "0.0.0-dev-01", "0.0.0-dev-1415x", "0.0.0-beta-19507", "0.0.1-dev-1415"]) {
+    await assert.rejects(host({ version }), /requires stable OpenCode 2.x >=2.3.0 or a 0.0.0-dev build/)
   }
-  await assert.rejects(plugin.setup({}), /requires stable OpenCode 2.x >=2.3.0/)
-  for (const version of ["2.3.0+build.1", "2.3.1", "2.10.0"]) {
+  await assert.rejects(plugin.setup({}), /requires stable OpenCode 2.x >=2.3.0 or a 0.0.0-dev build/)
+  for (const version of ["2.3.0+build.1", "2.3.1", "2.10.0", "0.0.0-dev-1415", "0.0.0-dev-1469"]) {
     const h = await host({ version })
     await h.cleanup()
   }

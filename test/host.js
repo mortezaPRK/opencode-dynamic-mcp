@@ -59,7 +59,7 @@ export const tool = (namespace, name = "lookup", options = {}) => ({
   execute: async () => ({ content: `${namespace} executed` }),
 })
 
-export async function host({ servers = ["docs"], tools = [tool("docs")], skills = [], version = "2.3.0", options = {}, storage = new Map(), history = new Map(), skillExecute } = {}) {
+export async function host({ servers = ["docs"], tools = [tool("docs")], skills = [], version = "2.3.0", options = {}, storage = new Map(), history = new Map(), skillExecute, dynamic } = {}) {
   const serverRecord = (server) => typeof server === "string"
     ? { name: server, status: { status: "connected" }, config: { type: "remote", url: "https://example.test" } }
     : server
@@ -122,6 +122,17 @@ export async function host({ servers = ["docs"], tools = [tool("docs")], skills 
   }
   if (!tools.some((tool) => tool.id === "skill")) tools.push(nativeSkill)
   const mcpRegistry = registry(config, "name")
+  // Faithful runtime model of the V2 MCP producer for servers that plugins add with editor.set():
+  // a disabled server is never started; an enabled one connects when the host reconciles.
+  // `dynamic.status(name, config)` picks the outcome (default: connected).
+  const dynamicNames = new Set()
+  const started = []
+  const lastDynamic = new Map()
+  const resolveStatus = (entry) => {
+    if (entry.config.disabled) return { status: "disabled" }
+    const chosen = dynamic?.status?.(entry.name, entry.config)
+    return chosen ?? { status: "connected" }
+  }
   const subscribers = new Set()
   const emit = async (event) => Promise.all([...subscribers].map((subscriber) => subscriber(event)))
   const ctx = {
@@ -160,7 +171,13 @@ export async function host({ servers = ["docs"], tools = [tool("docs")], skills 
     },
     mcp: {
       list: async () => {
-        effectiveMCP = await mcpRegistry.list()
+        effectiveMCP = (await mcpRegistry.list()).map((entry) => {
+          if (!dynamicNames.has(entry.name)) return entry
+          const status = resolveStatus(entry)
+          if (status.status === "connected" && lastDynamic.get(entry.name) !== "connected") started.push(entry.name)
+          lastDynamic.set(entry.name, status.status)
+          return { ...entry, status }
+        })
         for (const server of effectiveMCP) producerNamespaces.add(serverNamespace(server.name))
         const signature = JSON.stringify(effectiveMCP)
         if (signature !== mcpSignature) {
@@ -176,6 +193,11 @@ export async function host({ servers = ["docs"], tools = [tool("docs")], skills 
           entry.config = { ...entry.config }
           update(entry.config)
         }),
+        set: (name, value) => {
+          dynamicNames.add(name)
+          editor.add({ name, config: structuredClone(value), status: { status: "pending" } })
+        },
+        remove: (name) => editor.remove(name),
       })),
       reload: mcpRegistry.reload,
     },
@@ -213,7 +235,7 @@ export async function host({ servers = ["docs"], tools = [tool("docs")], skills 
     sessionID, tool: "skill", input, status, result,
   })
   return {
-    ctx, cleanup, fire, after, emit, storage, history, tools, config, skills, subscribers, snapshot,
+    ctx, cleanup, fire, after, emit, storage, history, tools, config, skills, subscribers, snapshot, started,
     assertNativePermission,
     refresh: async () => {
       await ctx.mcp.reload()

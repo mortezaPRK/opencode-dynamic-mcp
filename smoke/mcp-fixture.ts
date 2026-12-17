@@ -2,10 +2,10 @@
 import { writeFileSync } from "node:fs"
 import { createInterface } from "node:readline"
 import { dirname, join } from "node:path"
-import { howGuidance, howWorkspace, pong } from "./scripted-provider.ts"
+import { gateGuidance, gateWorkspace, pong } from "./scripted-provider.ts"
 
 const [pidFile, stoppedFile, mode] = process.argv.slice(2)
-const callsFile = join(dirname(pidFile), mode === "archive" ? "archive.calls" : "fixture.calls")
+const callsFile = join(dirname(pidFile), mode === "archive" ? "archive.calls" : mode === "triage" ? "triage.calls" : "fixture.calls")
 let calls = 0
 writeFileSync(pidFile, String(process.pid))
 writeFileSync(callsFile, "0")
@@ -24,7 +24,7 @@ lines.on("line", (line) => {
       protocolVersion: "2025-11-25",
       capabilities: { tools: {} },
       serverInfo: { name: "dynamic-mcp-smoke", version: "1.0.0" },
-      instructions: mode === "archive" ? "SMOKE_UNRELATED_ARCHIVE_GUIDANCE" : howGuidance,
+      instructions: mode === "archive" ? "SMOKE_UNRELATED_ARCHIVE_GUIDANCE" : gateGuidance,
     },
     "tools/list": { tools: [{
       name: "ping", description: "Ping fixture documentation",
@@ -38,7 +38,7 @@ lines.on("line", (line) => {
   let result = replies[request.method]
   if (request.method === "tools/call" && request.params?.name === "ping") {
     writeFileSync(callsFile, String(++calls))
-    result = { content: [{ type: "text", text: request.params.arguments?.workspace !== howWorkspace
+    result = { content: [{ type: "text", text: request.params.arguments?.workspace !== gateWorkspace
       ? "WRONG WORKSPACE" : pong }] }
   }
   const response = result === undefined

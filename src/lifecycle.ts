@@ -30,7 +30,22 @@ export function persistence(storage: Plugin.Context["storage"]) {
       const snapshot = activation.serialize()
       return enqueue(`session/${id}`, () => storage.set(`session/${id}`, { ...snapshot }))
     },
-    removeSession: (id: string) => enqueue(`session/${id}`, () => storage.remove(`session/${id}`)),
+    removeSession: (id: string) => Promise.all([
+      enqueue(`session/${id}`, () => storage.remove(`session/${id}`)),
+      enqueue(`skill-grants/${id}`, () => storage.remove(`skill-grants/${id}`)),
+    ]).then(() => {}),
+    saveGrants(id: string, skills: readonly string[]) {
+      const snapshot = { version: 1, skills: [...skills] }
+      return enqueue(`skill-grants/${id}`, () => storage.set(`skill-grants/${id}`, snapshot))
+    },
+    /** Skill IDs whose MCP servers a session may use. Corrupt entries grant nothing. */
+    async grants(id: string): Promise<string[]> {
+      const value: unknown = await storage.get(`skill-grants/${id}`)
+      if (!value || typeof value !== "object" || Array.isArray(value)) return []
+      const { version, skills } = value as { version?: unknown; skills?: unknown }
+      if (version !== 1 || !Array.isArray(skills) || !skills.every((skill) => typeof skill === "string" && skill)) return []
+      return skills
+    },
     saveGuidance(name: string, guidance: Guidance) {
       const snapshot = { version: 1, ...guidance }
       return enqueue(`instructions/${name}`, () => storage.set(`instructions/${name}`, snapshot))

@@ -24,7 +24,8 @@ test("CI fails discovery instead of silently dropping a required target", () => 
 
 test("historical probes do not include the supported floor, newer releases, or dev", () => {
   for (const version of ["2.0.32", "2.1.4", "2.2.5"]) assert.equal(isHistoricalProbe(version), true)
-  for (const version of ["2.2.6", "2.2.10", "2.10.0", dev]) assert.equal(isHistoricalProbe(version), false)
+  for (const version of ["2.3.0", "2.10.0", dev]) assert.equal(isHistoricalProbe(version), false)
+  for (const version of ["2.2.6", "2.2.10"]) assert.equal(isHistoricalProbe(version), true)
 })
 
 test("summary distinguishes earliest pass from the contiguous floor", () => {
